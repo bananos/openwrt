@@ -1,0 +1,870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Sat, 28 Nov 2026 22:52:01 +0200
+Subject: [PATCH] b43: N-PHY: calibration, power control and RX setup on radio
+ 2057 rev 13
+
+On N-PHY rev 17 with radio 2057 rev 13 (BCM5357/53572, ASUS RT-N12 D1),
+do what wl 5.110 does on that board (from register captures of it), and
+port brcmsmac where b43 had stubs:
+
+TX:
+- Run the TX I/Q-LO calibration at PHY init, after a TX gain
+  pre-calibration (PAD 24/19/15/12/10 at a baseband multiplier of 0x40
+  per core, TSSI 20 over idle) that also sets the multiplier the
+  calibration ladders scale by; and again after a channel change (not
+  while scanning). The coefficients come out as wl's.
+- Idle TSSI: wl's RF sequencer table 8 values, the PA and T/R switch
+  overrides, and TSSI mux 0x11 only while measuring (0x01 in
+  operation); before, the measurement read the ADC minimum.
+- T/R switch override value 2 on core 1 in the calibration setup and the
+  LO feed-through table left at 0.
+- Per-rate TX power: fill tx_power_offset[] (tables 26/27, offset 64)
+  from b43's PPR (the SROM's cck2gpo, ofdm2gpo, mcs2gpo, CDD and STBC
+  offsets, capped by the regulatory limit and the user's TX power), as
+  brcmsmac does; b43 never filled it, so every rate went at the target.
+
+RX:
+- Gain control (b43's rev 7+ setup was an empty TODO): the LNA and gain
+  tables, clip detection, the initial and clip gains, the clip
+  thresholds and CRS minimum powers, and RF sequence command 5 (update
+  gain U) with delays 6, 15, 1, as wl does.
+- RSSI: wl's calibration results on that board, until b43 calibrates.
+- RX I/Q calibration: port brcmsmac's wlc_phy_cal_rxiq_nphy_rev3() for
+  rev 7+ with radio 2057 at 2.4 GHz (PHY setup and cleanup, the TX-RX
+  coupler, the gain search over the rev 7 gain table), run at PHY init
+  and after a channel change; wl's values are the fallback if it fails.
+  Save and restore 0x2ff around it, whose T/R switch override it left
+  set.
+- Energy detect (CRS assert/deassert) thresholds as b43 writes them on
+  revs 3-6; wl writes them on rev 17 too.
+- RC calibration: the S cap reads 0 on this radio, so the LPF entries in
+  table 7 lacked it; use the B cap then, as wl's entries show.
+
+On an ASUS RT-N12 D1 the RX I/Q calibration finds wl's gain (table entry
+3) and close I/Q terms (0x76 / 0x3f7, wl 0x7c / 0x3f8); TX retries fell
+from 43% to 12%, and the microcode's bad FCS / bad PLCP counts roughly
+halved with the gain U sequence.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/phy_n.c | 675 +++++++++++++++++++++-
+ 1 file changed, 671 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/phy_n.c b/drivers/net/wireless/broadcom/b43/phy_n.c
+index 011a3d4..839abf2 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_n.c
++++ b/drivers/net/wireless/broadcom/b43/phy_n.c
+@@ -2507,10 +2507,84 @@ static void b43_nphy_gain_ctl_workarounds_rev19(struct b43_wldev *dev)
+ 	/* TODO */
+ }
+ 
++/*
++ * Radio 2057 rev 13 (BCM5357/53572) at 2.4 GHz: the RX gain control setup of
++ * wl 5.110.27 on the ASUS RT-N12 D1, from its register writes (laid out as
++ * b43-next's rev 14 one): the LNA and gain tables, clip detection, initial and
++ * clip gains, the clip thresholds and the CRS minimum powers.
++ */
++static void b43_nphy_gain_ctl_workarounds_2057_rev13_2g(struct b43_wldev *dev)
++{
++	static const u8 trloss[2] = { 0x09, 0x09 };
++	static const u8 lna1_gain[4] = { 0x0a, 0x0f, 0x13, 0x19 };
++	static const u8 lna2_gain[4] = { 0xff, 0x08, 0x0c, 0x10 };
++	static const u8 gain_db[10] = { 0xfc, 0xff, 0x02, 0x05, 0x05,
++					0x05, 0x05, 0x05, 0x05, 0x05 };
++	static const u8 gain_bits[10] = { 0x00, 0x01, 0x02, 0x03, 0x03,
++					  0x03, 0x03, 0x03, 0x03, 0x03 };
++	static const u8 tbl4[4] = { 0x00, 0x00, 0x00, 0x7f };
++	static const u16 rfseq_init[2] = { 0x5136, 0x5136 };
++	unsigned int c;
++
++	for (c = 0; c < 2; c++) {
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 0), 2, trloss);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 8), 4, lna1_gain);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 16), 4, lna2_gain);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 32), 10, gain_db);
++		b43_ntab_write_bulk(dev, B43_NTAB8(2 + c, 32), 10, gain_bits);
++	}
++	b43_ntab_write_bulk(dev, B43_NTAB8(4, 16), 4, tbl4);
++	b43_ntab_write_bulk(dev, B43_NTAB8(4, 80), 4, tbl4);
++
++	b43_phy_set(dev, B43_NPHY_C1_CGAINI, B43_NPHY_C1_CGAINI_CL2DETECT);
++	b43_phy_set(dev, B43_NPHY_C2_CGAINI, B43_NPHY_C2_CGAINI_CL2DETECT);
++
++	for (c = 0; c < 2; c++) {
++		u16 r = c ? 0x2a7 : 0x020;	/* REV3_Cx_INITGAIN_A */
++
++		b43_phy_write(dev, B43_PHY_N(r + 0), 0x006c);	/* INITGAIN_A */
++		b43_phy_write(dev, B43_PHY_N(r + 1), 0x0514);	/* INITGAIN_B */
++		b43_phy_write(dev, B43_PHY_N(r + 2), 0x002c);	/* CLIP_HIGAIN_A */
++		b43_phy_write(dev, B43_PHY_N(r + 3), 0x0224);	/* CLIP_HIGAIN_B */
++	}
++	b43_phy_write(dev, B43_PHY_N(0x037), 0x0024);	/* REV3_C1_CLIP_LOGAIN_A */
++	b43_phy_write(dev, B43_PHY_N(0x038), 0x0318);	/* REV3_C1_CLIP_LOGAIN_B */
++	b43_phy_write(dev, B43_PHY_N(0x2ad), 0x0024);	/* REV3_C2_CLIP_LOGAIN_A */
++	b43_phy_write(dev, B43_PHY_N(0x2ae), 0x0318);	/* REV3_C2_CLIP_LOGAIN_B */
++
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x106), 2, rfseq_init);
++
++	b43_phy_write(dev, B43_NPHY_C1_NBCLIPTHRES, 0x0012);
++	b43_phy_write(dev, B43_NPHY_C2_NBCLIPTHRES, 0x0012);
++	b43_phy_maskset(dev, B43_NPHY_CRSMINPOWERL0, 0xFF00, 0x0042);
++	b43_phy_maskset(dev, B43_NPHY_CRSMINPOWERU0, 0xFF00, 0x0042);
++	b43_phy_maskset(dev, B43_NPHY_BPHYCRSMINPOWER0, 0xFF00, 0x0046);
++	b43_phy_maskset(dev, B43_PHY_N(0x323), 0xFF00, 0x0040);
++	b43_phy_write(dev, B43_PHY_N(0x169), 0x1c02);
++	b43_phy_write(dev, B43_PHY_N(0x300), 0x0155);
++	b43_phy_write(dev, B43_PHY_N(0x301), 0x0155);
++
++	/* The RF sequence of an upper gain update (RX gain, clear HIQ
++	 * disable, HPF bandwidth), with wl's delays */
++	{
++		u8 events[] = { 0x7, 0x8, 0xe };
++		u8 delays[] = { 0x6, 0xf, 0x1 };
++
++		b43_nphy_set_rf_sequence(dev, B43_RFSEQ_UPDATE_GAINU, events,
++					 delays, ARRAY_SIZE(events));
++	}
++}
++
+ static void b43_nphy_gain_ctl_workarounds_rev7(struct b43_wldev *dev)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+ 
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13 &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
++		b43_nphy_gain_ctl_workarounds_2057_rev13_2g(dev);
++		return;
++	}
++
+ 	switch (phy->rev) {
+ 	/* TODO */
+ 	}
+@@ -2819,6 +2893,14 @@ static void b43_nphy_workarounds_rev7plus(struct b43_wldev *dev)
+ 
+ 	bcap_val = b43_radio_read(dev, R2057_RCCAL_BCAP_VAL);
+ 	scap_val = b43_radio_read(dev, R2057_RCCAL_SCAP_VAL);
++	/* Radio 2057 rev 13: the S cap reads 0 here; wl 5.110's LPF values
++	 * on the RT-N12 D1 carry an S cap equal to the B cap */
++	if (phy->radio_rev == 13) {
++		b43dbg(dev->wl, "RC cal: B cap %u, S cap %u\n", bcap_val,
++		       scap_val);
++		if (!scap_val)
++			scap_val = bcap_val;
++	}
+ 
+ 	if (b43_nphy_ipa(dev)) {
+ 		bool ghz2 = b43_current_band(dev->wl) == NL80211_BAND_2GHZ;
+@@ -3174,6 +3256,28 @@ static void b43_nphy_workarounds_rev7plus(struct b43_wldev *dev)
+ 
+ 	b43_nphy_gain_ctl_workarounds(dev);
+ 
++	/* Radio 2057 rev 13: the energy detect thresholds wl 5.110 writes,
++	 * those of revs 3-6 */
++	if (phy->radio_rev == 13) {
++		static const u16 ed[][2] = {
++			{ B43_NPHY_ED_CRS40ASSERTTHRESH0, 0x03eb },
++			{ B43_NPHY_ED_CRS40ASSERTTHRESH1, 0x03eb },
++			{ B43_NPHY_ED_CRS40DEASSERTTHRESH0, 0x0341 },
++			{ B43_NPHY_ED_CRS40DEASSERTTHRESH1, 0x0341 },
++			{ B43_NPHY_ED_CRS20LASSERTTHRESH0, 0x042b },
++			{ B43_NPHY_ED_CRS20LASSERTTHRESH1, 0x042b },
++			{ B43_NPHY_ED_CRS20LDEASSERTTHRESH0, 0x0381 },
++			{ B43_NPHY_ED_CRS20LDEASSERTTHRESH1, 0x0381 },
++			{ B43_NPHY_ED_CRS20UASSERTTHRESH0, 0x042b },
++			{ B43_NPHY_ED_CRS20UASSERTTHRESH1, 0x042b },
++			{ B43_NPHY_ED_CRS20UDEASSERTTHRESH0, 0x0381 },
++			{ B43_NPHY_ED_CRS20UDEASSERTTHRESH1, 0x0381 },
++		};
++
++		for (core = 0; core < ARRAY_SIZE(ed); core++)
++			b43_phy_write(dev, ed[core][0], ed[core][1]);
++	}
++
+ 	/* TODO
+ 	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x08), 4,
+ 			    aux_adc_vmid_rev7_core0);
+@@ -3983,6 +4087,11 @@ static void b43_nphy_tx_power_ctl_idle_tssi(struct b43_wldev *dev)
+ 
+ 	u32 tmp;
+ 	s32 rssi[4] = { };
++	static const u8 rfseq_off[4] = { 11, 27, 15, 31 };
++	u16 rfseq_save[4];
++	bool rev13 = phy->radio_ver == 0x2057 && phy->radio_rev == 13;
++	u16 reg2ff = 0;
++	int c;
+ 
+ 	if (phy->chandef->chan->flags & IEEE80211_CHAN_NO_IR)
+ 		return;
+@@ -3990,6 +4099,25 @@ static void b43_nphy_tx_power_ctl_idle_tssi(struct b43_wldev *dev)
+ 	if (b43_nphy_ipa(dev))
+ 		b43_nphy_ipa_internal_tssi_setup(dev);
+ 
++	/* Radio 2057 rev 13: wl 5.110 also sets RF sequencer table 8 and puts
++	 * the PA and TR switch under override before measuring. */
++	if (rev13) {
++		reg2ff = b43_phy_read(dev, 0x2ff);
++		for (c = 0; c < 4; c++)
++			rfseq_save[c] = b43_ntab_read(dev, B43_NTAB16(8, rfseq_off[c]));
++		b43_ntab_write(dev, B43_NTAB16(8, 11), 0x01a9);
++		b43_ntab_write(dev, B43_NTAB16(8, 27), 0x01a9);
++		b43_ntab_write(dev, B43_NTAB16(8, 15), 0x0002);
++		b43_ntab_write(dev, B43_NTAB16(8, 31), 0x0002);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++		b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, false, 0);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 3);
++		/* wl's TSSI mux for the measurement; 0x01 in operation */
++		b43_radio_write(dev, 0x17b, 0x11);
++		b43_radio_write(dev, 0x19b, 0x11);
++	}
++
+ 	if (phy->rev >= 19)
+ 		b43_nphy_rf_ctl_override_rev19(dev, 0x1000, 0, 3, false, 0);
+ 	else if (phy->rev >= 7)
+@@ -4012,6 +4140,16 @@ static void b43_nphy_tx_power_ctl_idle_tssi(struct b43_wldev *dev)
+ 	else if (phy->rev >= 3)
+ 		b43_nphy_rf_ctl_override(dev, 0x2000, 0, 3, true);
+ 
++	if (rev13) {
++		b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, true, 0);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++		b43_phy_write(dev, 0x2ff, reg2ff);
++		b43_radio_write(dev, 0x17b, 0x01);
++		b43_radio_write(dev, 0x19b, 0x01);
++		for (c = 0; c < 4; c++)
++			b43_ntab_write(dev, B43_NTAB16(8, rfseq_off[c]), rfseq_save[c]);
++	}
++
+ 	if (phy->rev >= 19) {
+ 		/* TODO */
+ 		return;
+@@ -4180,6 +4318,22 @@ static void b43_nphy_tx_power_ctl_setup(struct b43_wldev *dev)
+ 	if (ppr_max) {
+ 		target[0] = ppr_max;
+ 		target[1] = ppr_max;
++
++		/*
++		 * The per-rate powers relative to the target, for the adjusted
++		 * power table (as brcmsmac's tx_power_offset[]): b43's PPR
++		 * rates are in the order of its first 52 entries (CCK, OFDM,
++		 * OFDM CDD, MCS 20 MHz SISO, CDD, STBC, SDM). 40 MHz: none yet.
++		 * So far only on radio 2057 rev 13, where it was tested.
++		 */
++		memset(nphy->tx_power_offset, 0, sizeof(nphy->tx_power_offset));
++		for (i = 0; phy->radio_ver == 0x2057 && phy->radio_rev == 13 &&
++			    i < B43_PPR_RATES_NUM &&
++			    i < ARRAY_SIZE(nphy->tx_power_offset); i++) {
++			u8 r = nphy->tx_pwr_max_ppr.__all_rates[i];
++
++			nphy->tx_power_offset[i] = r && r < ppr_max ? ppr_max - r : 0;
++		}
+ 	}
+ 
+ 	if (dev->phy.rev >= 3) {
+@@ -4713,6 +4867,10 @@ static void b43_nphy_tx_pwr_ctrl_coef_setup(struct b43_wldev *dev)
+ 
+ 	for (i = 0; i < 2; i++) {
+ 		tmp = buffer[5 + i];
++		/* wl 5.110 leaves the LO feed-through table at 0 on radio
++		 * 2057 rev 13 (its LO correction is elsewhere) */
++		if (dev->phy.radio_ver == 0x2057 && dev->phy.radio_rev == 13)
++			tmp = 0;
+ 		real_part = (tmp >> 8) & 0xFF;
+ 		imag_part = (tmp & 0xFF);
+ 		b43_phy_write(dev, B43_NPHY_TABLE_ADDR,
+@@ -5236,7 +5394,9 @@ static void b43_nphy_tx_cal_phy_setup(struct b43_wldev *dev)
+ 			b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA,
+ 						      0, 3);
+ 		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 1);
+-		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 8, 2);
++		/* radio 2057 rev 13: wl 5.110 sets 2 on core 1 too */
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW,
++			phy->radio_ver == 0x2057 && phy->radio_rev == 13 ? 2 : 8, 2);
+ 
+ 		regs[9] = b43_phy_read(dev, B43_NPHY_PAPD_EN0);
+ 		regs[10] = b43_phy_read(dev, B43_NPHY_PAPD_EN1);
+@@ -5908,9 +6068,328 @@ static int b43_nphy_rev2_cal_rx_iq(struct b43_wldev *dev,
+ 	return ret;
+ }
+ 
++
++/*
++ * RX I/Q calibration of rev 7+ N-PHYs with radio 2057, ported from brcmsmac
++ * (wlc_phy_cal_rxiq_nphy_rev3() and its PHY setup, radio setup and gain
++ * search, rev 7 paths; RC calibration is rev < 7 only).
++ */
++#define B43_NPHY_RXCAL_TONEAMP		181
++#define B43_NPHY_RXCAL_TONEFREQ_20MHZ	2000
++#define B43_NPHY_RXCAL_TONEFREQ_40MHZ	4000
++
++struct b43_nphy_rxcal_gain {
++	u16 lpf_biq1, lpf_biq0, lna2, lna1;
++	s8 txpwrindex;
++};
++
++/* brcmsmac's nphy_ipa_rxcal_gaintbl_2GHz_rev7 */
++static const struct b43_nphy_rxcal_gain b43_nphy_rxcal_gaintbl_2g_rev7[] = {
++	{ 0, 0, 0, 0, 10 }, { 0, 0, 1, 0, 10 }, { 0, 1, 2, 0, 10 },
++	{ 0, 1, 3, 0, 10 }, { 0, 4, 3, 0, 10 }, { 0, 6, 3, 0, 10 },
++};
++
++struct b43_nphy_rxcal_save {
++	u16 phy[16];
++	u16 radio[4];
++	bool txidx_set[2];
++	u16 afe_over[2], dacgain[2], radgain[2], m1m2;
++};
++
++/* TX gain of the power control table's entry @idx on @core (brcmsmac's
++ * wlc_phy_txpwr_index_nphy() without the calibration restore), saved first */
++static void b43_nphy_rxcal_txpwr_index(struct b43_wldev *dev, u8 core, u8 idx,
++				       struct b43_nphy_rxcal_save *sv)
++{
++	u32 txgain = b43_ntab_read(dev, B43_NTAB32(26 + core, 192 + idx));
++	u16 m1m2, reg_over = core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1;
++	u16 reg_dac = core ? B43_NPHY_AFECTL_DACGAIN2 : B43_NPHY_AFECTL_DACGAIN1;
++	u16 rad_gain = (txgain >> 16) & 0x1ffff;
++	u8 bbmult = txgain & 0xff;
++
++	if (!sv->txidx_set[core]) {
++		sv->afe_over[core] = b43_phy_read(dev, reg_over);
++		sv->dacgain[core] = b43_phy_read(dev, reg_dac);
++		sv->radgain[core] = b43_ntab_read(dev, B43_NTAB16(7, 0x110 + core));
++		if (!sv->txidx_set[!core])
++			sv->m1m2 = b43_ntab_read(dev, B43_NTAB16(15, 87));
++		sv->txidx_set[core] = true;
++	}
++	b43_phy_set(dev, reg_over, 0x0100);
++	b43_phy_write(dev, reg_dac, (txgain >> 8) & 0x3f);
++	b43_ntab_write(dev, B43_NTAB16(7, 0x110 + core), rad_gain);
++	m1m2 = b43_ntab_read(dev, B43_NTAB16(15, 87));
++	m1m2 &= core ? 0xff00 : 0x00ff;
++	m1m2 |= core ? bbmult : bbmult << 8;
++	b43_ntab_write(dev, B43_NTAB16(15, 87), m1m2);
++}
++
++static void b43_nphy_rxcal_txpwr_restore(struct b43_wldev *dev,
++					 struct b43_nphy_rxcal_save *sv)
++{
++	int core;
++
++	for (core = 0; core < 2; core++) {
++		if (!sv->txidx_set[core])
++			continue;
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1,
++			      sv->afe_over[core]);
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_DACGAIN2 :
++			      B43_NPHY_AFECTL_DACGAIN1, sv->dacgain[core]);
++		b43_ntab_write(dev, B43_NTAB16(7, 0x110 + core), sv->radgain[core]);
++	}
++	if (sv->txidx_set[0] || sv->txidx_set[1])
++		b43_ntab_write(dev, B43_NTAB16(15, 87), sv->m1m2);
++	sv->txidx_set[0] = sv->txidx_set[1] = false;
++}
++
++static const u16 b43_nphy_rxcal_phy_regs_rev7[] = {
++	0x0a2, 0x091, 0x092, 0x07a, 0x07d, 0x0e7, 0x0ec,
++	0x342, 0x343, 0x346, 0x347, 0x297, 0x29b,
++	0x2ff,	/* the T/R switch override bits */
++};
++
++static void b43_nphy_rxcal_phy_setup_rev7(struct b43_wldev *dev, u8 rx_core,
++					  struct b43_nphy_rxcal_save *sv)
++{
++	u16 afe_c = rx_core ? B43_NPHY_AFECTL_C2 : B43_NPHY_AFECTL_C1;
++	u16 afe_over = rx_core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1;
++	u8 tx_core = rx_core;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(b43_nphy_rxcal_phy_regs_rev7); i++)
++		sv->phy[i] = b43_phy_read(dev, b43_nphy_rxcal_phy_regs_rev7[i]);
++	sv->phy[14] = b43_phy_read(dev, afe_c);
++	sv->phy[15] = b43_phy_read(dev, afe_over);
++
++	b43_phy_mask(dev, 0x297, ~0x0001);
++	b43_phy_mask(dev, 0x29b, ~0x0001);
++
++	b43_phy_maskset(dev, B43_NPHY_RFSEQCA, 0xfff0, 1 << tx_core);
++	b43_phy_maskset(dev, B43_NPHY_RFSEQCA, 0x0fff, (1 << (1 - rx_core)) << 12);
++
++	b43_phy_mask(dev, afe_c, ~0x0004);
++	b43_phy_set(dev, afe_over, 0x0004);
++
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0, false, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x200, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x400, 1, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1, 1, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x2, 1, 0, false, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x800, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, b43_is_40mhz(dev) ? 2 : 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x20, 0, 0, false, 1);
++
++	b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RX2TX);
++
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 0x1, rx_core + 1);
++}
++
++static void b43_nphy_rxcal_phy_cleanup_rev7(struct b43_wldev *dev, u8 rx_core,
++					    struct b43_nphy_rxcal_save *sv)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(b43_nphy_rxcal_phy_regs_rev7); i++)
++		b43_phy_write(dev, b43_nphy_rxcal_phy_regs_rev7[i], sv->phy[i]);
++	b43_phy_write(dev, rx_core ? B43_NPHY_AFECTL_C2 : B43_NPHY_AFECTL_C1, sv->phy[14]);
++	b43_phy_write(dev, rx_core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1,
++		      sv->phy[15]);
++}
++
++/* the TX-RX coupler of radio 2057 at 2.4 GHz */
++static void b43_nphy_rxcal_radio_setup_rev7(struct b43_wldev *dev, u8 rx_core,
++					    struct b43_nphy_rxcal_save *sv)
++{
++
++	sv->radio[0] = b43_radio_read(dev, R2057_TX0_TXRXCOUPLE_2G_PWRUP);
++	sv->radio[1] = b43_radio_read(dev, R2057_TX0_TXRXCOUPLE_2G_ATTEN);
++	sv->radio[2] = b43_radio_read(dev, R2057_TX1_TXRXCOUPLE_2G_PWRUP);
++	sv->radio[3] = b43_radio_read(dev, R2057_TX1_TXRXCOUPLE_2G_ATTEN);
++
++	/* as brcmsmac, and as wl 5.110 on radio rev 13 */
++	b43_radio_write(dev, rx_core ? R2057_TX1_TXRXCOUPLE_2G_PWRUP :
++			R2057_TX0_TXRXCOUPLE_2G_PWRUP, 0x3);
++	b43_radio_write(dev, rx_core ? R2057_TX1_TXRXCOUPLE_2G_ATTEN :
++			R2057_TX0_TXRXCOUPLE_2G_ATTEN, 0x7f);
++}
++
++static void b43_nphy_rxcal_radio_cleanup_rev7(struct b43_wldev *dev,
++					      struct b43_nphy_rxcal_save *sv)
++{
++	b43_radio_write(dev, R2057_TX0_TXRXCOUPLE_2G_PWRUP, sv->radio[0]);
++	b43_radio_write(dev, R2057_TX0_TXRXCOUPLE_2G_ATTEN, sv->radio[1]);
++	b43_radio_write(dev, R2057_TX1_TXRXCOUPLE_2G_PWRUP, sv->radio[2]);
++	b43_radio_write(dev, R2057_TX1_TXRXCOUPLE_2G_ATTEN, sv->radio[3]);
++}
++
++static void b43_nphy_rxcal_set_rxgain(struct b43_wldev *dev,
++				      const struct b43_nphy_rxcal_gain *g,
++				      u16 lpf_biq1)
++{
++	const u16 mix_tia_gain = 3;
++
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_RX_GAIN,
++		(lpf_biq1 << 12) | (g->lpf_biq0 << 8) | (mix_tia_gain << 4) |
++		(g->lna2 << 2) | g->lna1, 0x3, false);
++}
++
++/* brcmsmac's wlc_phy_rxcal_gainctrl_nphy_rev5(), rev 7 at 2.4 GHz */
++static void b43_nphy_rxcal_gainctrl_rev7(struct b43_wldev *dev, u8 rx_core,
++					 struct b43_nphy_rxcal_save *sv)
++{
++	const struct b43_nphy_rxcal_gain *tbl = b43_nphy_rxcal_gaintbl_2g_rev7;
++	const int max_idx = ARRAY_SIZE(b43_nphy_rxcal_gaintbl_2g_rev7) - 1;
++	const u32 thresh_pwr = 10000;
++	const u16 num_samps = 1024;
++	struct b43_phy_n_iq_comp save_comp, zero_comp = { };
++	struct nphy_iq_est est;
++	u32 i_pwr, q_pwr, curr_pwr, optim_pwr = 0, prev_pwr = 0;
++	int curr = 3, prev = 0, optim = 0, dirn = 0;	/* 0 init, 1 up, 2 down */
++	bool done = false;
++	int fine, delta;
++	u16 lpf_biq1;
++	u8 tx_core = rx_core;
++
++	b43_nphy_rx_iq_coeffs(dev, false, &save_comp);
++	b43_nphy_rx_iq_coeffs(dev, true, &zero_comp);
++
++	do {
++		b43_nphy_rxcal_set_rxgain(dev, &tbl[curr], tbl[curr].lpf_biq1);
++		b43_nphy_rxcal_txpwr_index(dev, tx_core, tbl[curr].txpwrindex, sv);
++		b43_nphy_tx_tone(dev, b43_is_40mhz(dev) ?
++				 B43_NPHY_RXCAL_TONEFREQ_40MHZ :
++				 B43_NPHY_RXCAL_TONEFREQ_20MHZ,
++				 B43_NPHY_RXCAL_TONEAMP, false, false, false);
++		b43_nphy_rx_iq_est(dev, &est, num_samps, 32, false);
++		i_pwr = ((rx_core ? est.i1_pwr : est.i0_pwr) + num_samps / 2) / num_samps;
++		q_pwr = ((rx_core ? est.q1_pwr : est.q0_pwr) + num_samps / 2) / num_samps;
++		curr_pwr = i_pwr + q_pwr;
++
++		switch (dirn) {
++		case 0:
++			prev = curr;
++			if (curr_pwr > thresh_pwr) {
++				dirn = 2;
++				curr--;
++			} else {
++				dirn = 1;
++				curr++;
++			}
++			break;
++		case 1:
++			if (curr_pwr > thresh_pwr) {
++				done = true;
++				optim_pwr = prev_pwr;
++				optim = prev;
++			} else {
++				prev = curr;
++				curr++;
++			}
++			break;
++		case 2:
++			if (curr_pwr > thresh_pwr) {
++				prev = curr;
++				curr--;
++			} else {
++				done = true;
++				optim_pwr = curr_pwr;
++				optim = curr;
++			}
++			break;
++		}
++		if (!done && (curr < 0 || curr > max_idx)) {
++			done = true;
++			optim_pwr = curr_pwr;
++			optim = prev;
++		} else {
++			prev_pwr = curr_pwr;
++		}
++		b43_nphy_stop_playback(dev);
++	} while (!done);
++
++	/* fine gain: the LPF biquad 1 brings the tone to 2^13 */
++	delta = 13 - (optim_pwr ? fls(optim_pwr) : 0);
++	fine = (int)tbl[optim].lpf_biq1 + delta;
++	if (fine + (int)tbl[optim].lpf_biq0 > 10)
++		lpf_biq1 = 10 - tbl[optim].lpf_biq0;
++	else
++		lpf_biq1 = max(fine, 0);
++	b43_nphy_rxcal_set_rxgain(dev, &tbl[optim], lpf_biq1);
++	b43dbg(dev->wl, "RX cal core %u: gain index %d, power %u, LPF biq1 %u\n",
++	       rx_core, optim, optim_pwr, lpf_biq1);
++
++	b43_nphy_rx_iq_coeffs(dev, true, &save_comp);
++}
++
++static int b43_nphy_rev7_cal_rx_iq(struct b43_wldev *dev,
++				   struct nphy_txgains target)
++{
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct b43_nphy_rxcal_save sv = { };
++	struct nphy_iqcal_params params[2];
++	u16 bbcfg, gain_save[2], cal_gain[2];
++	u8 rxcore_state, core;
++	bool avoid = nphy->hang_avoid;
++
++	if (b43_current_band(dev->wl) != NL80211_BAND_2GHZ)
++		return -EOPNOTSUPP;
++
++	bbcfg = b43_phy_read(dev, B43_NPHY_BBCFG);
++	b43_phy_mask(dev, B43_NPHY_BBCFG, 0x7fff);
++	b43_nphy_stay_in_carrier_search(dev, true);
++	nphy->hang_avoid = false;
++
++	b43_ntab_read_bulk(dev, B43_NTAB16(7, 0x110), 2, gain_save);
++	for (core = 0; core < 2; core++) {
++		b43_nphy_iq_cal_gain_params(dev, core, target, &params[core]);
++		cal_gain[core] = params[core].cal_gain;
++	}
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, cal_gain);
++
++	rxcore_state = b43_nphy_get_rx_core_state(dev);
++	for (core = 0; core < 2; core++) {
++		if (!(rxcore_state & (1 << core)))
++			continue;
++		b43_nphy_rxcal_phy_setup_rev7(dev, core, &sv);
++		b43_nphy_rxcal_radio_setup_rev7(dev, core, &sv);
++		b43_nphy_rxcal_gainctrl_rev7(dev, core, &sv);
++		b43_nphy_tx_tone(dev, b43_is_40mhz(dev) ?
++				 B43_NPHY_RXCAL_TONEFREQ_40MHZ :
++				 B43_NPHY_RXCAL_TONEFREQ_20MHZ,
++				 B43_NPHY_RXCAL_TONEAMP, false, false, false);
++		b43_nphy_calc_rx_iq_comp(dev, 1 << core);
++		b43_nphy_stop_playback(dev);
++		b43_nphy_rxcal_txpwr_restore(dev, &sv);
++		b43_nphy_rxcal_radio_cleanup_rev7(dev, &sv);
++		b43_nphy_rxcal_phy_cleanup_rev7(dev, core, &sv);
++		b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RESET2RX);
++	}
++
++	b43_phy_write(dev, B43_NPHY_BBCFG, bbcfg);
++	b43_nphy_reset_cca(dev);
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_RX_GAIN, 0,
++					     0x3, true);
++	b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RESET2RX);
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, gain_save);
++
++	nphy->hang_avoid = avoid;
++	b43_nphy_stay_in_carrier_search(dev, false);
++	return 0;
++}
++
+ static int b43_nphy_rev3_cal_rx_iq(struct b43_wldev *dev,
+ 			struct nphy_txgains target, u8 type, bool debug)
+ {
++	struct b43_phy *phy = &dev->phy;
++
++	/* so far only where it was tested: radio 2057 rev 13 */
++	if (phy->rev >= 7 && phy->rev < 19 && phy->radio_ver == 0x2057 &&
++	    phy->radio_rev == 13)
++		return b43_nphy_rev7_cal_rx_iq(dev, target);
+ 	return -1;
+ }
+ 
+@@ -6115,6 +6594,121 @@ static void b43_nphy_superswitch_init(struct b43_wldev *dev, bool init)
+ 	}
+ }
+ 
++
++/*
++ * TX gain pre-calibration of radio 2057 rev 13 (BCM5357/53572, internal PA)
++ * at 2.4 GHz, as wl 5.110.27 runs it on the ASUS RT-N12 D1 before its TX
++ * I/Q-LO calibration (modelled on b43-next's rev 14 ePA one): after an idle
++ * TSSI read, each core plays a tone of amplitude 250 with only its baseband
++ * multiplier on and the TX gain forced to PAD 24, 19, 15, 12, 10 in turn,
++ * stopping once the TSSI over idle drops below the target, and keeps the
++ * closer of the last two. wl reached PAD 10 on both cores. Sets the
++ * multiplier the calibration ladders scale by and returns the gains.
++ */
++#define B43_NPHY_PRECAL13_GAIN(pad)	(0x7000 | ((pad) << 3) | 0x7)
++#define B43_NPHY_PRECAL13_TSSI		20
++#define B43_NPHY_PRECAL13_SAMPS		10
++static struct nphy_txgains b43_nphy_precal_txgain_2057_rev13(struct b43_wldev *dev)
++{
++	static const u8 pads[] = { 24, 19, 15, 12, 10 };
++	static const u8 tbl8_off[4] = { 0x0b, 0x0f, 0x1b, 0x1f };
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct nphy_txgains target = b43_nphy_get_tx_gains(dev);
++	u32 freq = b43_is_40mhz(dev) ? 5000 : 2500;
++	const s32 aim = B43_NPHY_PRECAL13_TSSI * B43_NPHY_PRECAL13_SAMPS;
++	u16 m0m1 = 0x4040, tbl8[4], afe_over[2], rad[2][8], reg2ff;
++	s32 rssi[4], idle[2], delta[ARRAY_SIZE(pads)];
++	u8 core, i, n, pick[2];
++	u32 tmp;
++	int k;
++
++	reg2ff = b43_phy_read(dev, 0x2ff);
++	afe_over[0] = b43_phy_read(dev, B43_NPHY_AFECTL_OVER1);
++	afe_over[1] = b43_phy_read(dev, B43_NPHY_AFECTL_OVER);
++	b43_phy_set(dev, B43_NPHY_AFECTL_OVER1, 0x0100);
++	b43_phy_set(dev, B43_NPHY_AFECTL_OVER, 0x0100);
++	for (k = 0; k < 4; k++)
++		tbl8[k] = b43_ntab_read(dev, B43_NTAB16(8, tbl8_off[k]));
++	for (core = 0; core < 2; core++)
++		for (k = 0; k < 8; k++)
++			rad[core][k] = b43_radio_read(dev, (core ? 0x195 : 0x175) + k);
++
++	b43_nphy_ipa_internal_tssi_setup(dev);
++	b43_radio_write(dev, 0x17b, 0x11);
++	b43_radio_write(dev, 0x19b, 0x11);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x0b), 0x01a9);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x1b), 0x01a9);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x0f), 0x0002);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x1f), 0x0002);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, false, 0);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 3);
++
++	/* idle TSSI: no tone, no gain forced */
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1000, 0, 3, false, 0);
++	b43_nphy_stop_playback(dev);
++	b43_nphy_tx_tone(dev, 4000, 0, false, false, false);
++	udelay(20);
++	tmp = b43_nphy_poll_rssi(dev, N_RSSI_TSSI_2G, rssi, 1);
++	b43_nphy_stop_playback(dev);
++	idle[0] = (s8)(tmp >> 24);
++	idle[1] = (s8)(tmp >> 8);
++
++	for (core = 0; core < 2; core++) {
++		for (n = 0; n < ARRAY_SIZE(pads); n++) {
++			u16 mult = core ? m0m1 & 0x00ff : m0m1 & 0xff00;
++
++			b43_nphy_tx_tone(dev, freq, 250, false, false, false);
++			b43_ntab_write(dev, B43_NTAB16(15, 87), mult);
++			b43_ntab_write(dev, B43_NTAB16(15, 95), mult);
++			b43_nphy_rf_ctl_override_rev7(dev, 0x1000,
++				B43_NPHY_PRECAL13_GAIN(pads[n]), 3, false, 0);
++			udelay(50);
++			b43_nphy_poll_rssi(dev, N_RSSI_TSSI_2G, rssi,
++					   B43_NPHY_PRECAL13_SAMPS);
++			nphy->bb_mult_save = 0;
++			b43_nphy_stop_playback(dev);
++			delta[n] = rssi[core ? 2 : 0] -
++				   B43_NPHY_PRECAL13_SAMPS * idle[core];
++			if (delta[n] < aim)
++				break;
++		}
++		if (n == ARRAY_SIZE(pads))
++			n--;
++		i = n;
++		if (n && abs(delta[n - 1] - aim) <= abs(delta[n] - aim))
++			i = n - 1;
++		pick[core] = pads[i];
++		b43dbg(dev->wl, "TX gain precal core %u: idle %d, PAD %u (delta %d at PAD %u, %d at PAD %u)\n",
++		       core, idle[core], pick[core], delta[0], pads[0], delta[n], pads[n]);
++	}
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1000, 0, 3, true, 0);
++	b43_ntab_write(dev, B43_NTAB16(15, 87), m0m1);
++	b43_ntab_write(dev, B43_NTAB16(15, 95), m0m1);
++	b43_phy_write(dev, B43_NPHY_RFCTL_INTC1, 0);
++	b43_phy_write(dev, B43_NPHY_RFCTL_INTC2, 0);
++	b43_phy_write(dev, 0x2ff, reg2ff);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, true, 0);
++	for (core = 0; core < 2; core++)
++		for (k = 0; k < 8; k++)
++			b43_radio_write(dev, (core ? 0x195 : 0x175) + k, rad[core][k]);
++	for (k = 0; k < 4; k++)
++		b43_ntab_write(dev, B43_NTAB16(8, tbl8_off[k]), tbl8[k]);
++	b43_phy_write(dev, B43_NPHY_AFECTL_OVER1, afe_over[0]);
++	b43_phy_write(dev, B43_NPHY_AFECTL_OVER, afe_over[1]);
++
++	nphy->txcal_bbmult = m0m1;
++	for (core = 0; core < 2; core++) {
++		target.txgm[core] = 7;
++		target.pga[core] = 0;
++		target.pad[core] = pick[core];
++		target.ipa[core] = 7;
++	}
++	return target;
++}
++
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/Init/N */
+ static int b43_phy_initn(struct b43_wldev *dev)
+ {
+@@ -6129,6 +6723,7 @@ static int b43_phy_initn(struct b43_wldev *dev)
+ 
+ 	u16 clip[2];
+ 	bool do_cal = false;
++	bool rxcal_ok = false;
+ 
+ 	if ((dev->phy.rev >= 3) &&
+ 	   (sprom->boardflags_lo & B43_BFL_EXTLNA) &&
+@@ -6295,7 +6890,8 @@ static int b43_phy_initn(struct b43_wldev *dev)
+ 
+ 			if (nphy->antsel_type == 2)
+ 				b43_nphy_superswitch_init(dev, true);
+-			if (nphy->perical != 2) {
++			if (nphy->perical != 2 ||
++			    (phy->radio_ver == 0x2057 && phy->radio_rev == 13)) {
+ 				b43_nphy_rssi_cal(dev);
+ 				if (phy->rev >= 3) {
+ 					nphy->cal_orig_pwr_idx[0] =
+@@ -6304,10 +6900,14 @@ static int b43_phy_initn(struct b43_wldev *dev)
+ 					    nphy->txpwrindex[1].index_internal;
+ 					/* TODO N PHY Pre Calibrate TX Gain */
+ 					target = b43_nphy_get_tx_gains(dev);
++					if (phy->radio_ver == 0x2057 && phy->radio_rev == 13)
++						target = b43_nphy_precal_txgain_2057_rev13(dev);
+ 				}
+ 				if (!b43_nphy_cal_tx_iq_lo(dev, target, true, false))
+-					if (b43_nphy_cal_rx_iq(dev, target, 2, 0) == 0)
++					if (b43_nphy_cal_rx_iq(dev, target, 2, 0) == 0) {
++						rxcal_ok = true;
+ 						b43_nphy_save_cal(dev);
++					}
+ 			} else if (nphy->mphase_cal_phase_id == 0)
+ 				;/* N PHY Periodic Calibration with arg 3 */
+ 		} else {
+@@ -6317,6 +6917,41 @@ static int b43_phy_initn(struct b43_wldev *dev)
+ 
+ 	b43_nphy_tx_pwr_ctrl_coef_setup(dev);
+ 	b43_nphy_tx_power_ctrl(dev, tx_pwr_state);
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13) {
++		/*
++		 * Radio 2057 rev 13: the RSSI calibration results of wl 5.110 on
++		 * the ASUS RT-N12 D1. b43's RSSI calibration leaves its defaults
++		 * on this radio; until it does more, use these.
++		 */
++		static const u16 rssi_regs[][2] = {
++			{ 0x19b, 0x004c }, { 0x19c, 0x0000 }, { 0x19d, 0x0000 },
++			{ 0x19e, 0x0026 }, { 0x19f, 0x0018 }, { 0x1a0, 0x0004 },
++			{ 0x1a1, 0x004c }, { 0x1a2, 0xffae }, { 0x1a3, 0x004c },
++			{ 0x1a4, 0x003e }, { 0x1a5, 0x003e }, { 0x1a6, 0x0000 },
++			{ 0x1aa, 0x003e }, { 0x1ab, 0x003e }, { 0x1ac, 0x0001 },
++			{ 0x1ae, 0x0000 }, { 0x1b0, 0x003e }, { 0x1b1, 0x003e },
++			{ 0x1b2, 0x0000 }, { 0x1b6, 0x003e }, { 0x1b7, 0x003e },
++			{ 0x1b8, 0x003f },
++		};
++		int k;
++
++		for (k = 0; k < ARRAY_SIZE(rssi_regs); k++)
++			b43_phy_write(dev, rssi_regs[k][0], rssi_regs[k][1]);
++	}
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13 && rxcal_ok) {
++		struct b43_phy_n_iq_comp c;
++
++		b43_nphy_rx_iq_coeffs(dev, false, &c);
++		b43dbg(dev->wl, "RX I/Q comp: %04x %04x %04x %04x\n",
++		       (u16)c.a0, (u16)c.b0, (u16)c.a1, (u16)c.b1);
++	} else if (phy->radio_ver == 0x2057 && phy->radio_rev == 13) {
++		/* the RX I/Q compensation wl 5.110 calibrates on the RT-N12 D1,
++		 * if the RX I/Q calibration did not run */
++		b43_phy_write(dev, B43_NPHY_C1_RXIQ_COMPA0, 0x007c);
++		b43_phy_write(dev, B43_NPHY_C1_RXIQ_COMPB0, 0x000d);
++		b43_phy_write(dev, B43_NPHY_C2_RXIQ_COMPA1, 0x03f8);
++		b43_phy_write(dev, B43_NPHY_C2_RXIQ_COMPB1, 0x000f);
++	}
+ 	b43_phy_write(dev, B43_NPHY_TXMACIF_HOLDOFF, 0x0015);
+ 	b43_phy_write(dev, B43_NPHY_TXMACDELAY, 0x0320);
+ 	if (phy->rev >= 3 && phy->rev <= 6)
+@@ -6766,12 +7401,41 @@ static void b43_nphy_op_switch_analog(struct b43_wldev *dev, bool on)
+ 	}
+ }
+ 
++/*
++ * Radio 2057 rev 13: calibrate TX again after a channel change, as wl does
++ * (its I/Q coefficients differ between channels 1 and 6). Not during scans.
++ */
++static void b43_nphy_rev13_recal(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	struct b43_phy_n *nphy = phy->n;
++	struct nphy_txgains target;
++	bool pwrctl = nphy->txpwrctrl;
++	u16 c[4];
++
++	if (phy->radio_ver != 0x2057 || phy->radio_rev != 13 ||
++	    (dev->wl->hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) ||
++	    nphy->txiqlocal_chanspec.center_freq == phy->chandef->chan->center_freq)
++		return;
++
++	b43_nphy_tx_power_ctrl(dev, false);
++	target = b43_nphy_precal_txgain_2057_rev13(dev);
++	b43_nphy_cal_tx_iq_lo(dev, target, true, false);
++	b43_nphy_cal_rx_iq(dev, target, 2, 0);
++	b43_nphy_tx_pwr_ctrl_coef_setup(dev);
++	b43_nphy_tx_power_ctrl(dev, pwrctl);
++	b43_ntab_read_bulk(dev, B43_NTAB16(15, 80), 4, c);
++	b43dbg(dev->wl, "TX recalibrated on %u MHz: %04x %04x %04x %04x\n",
++	       phy->chandef->chan->center_freq, c[0], c[1], c[2], c[3]);
++}
++
+ static int b43_nphy_op_switch_channel(struct b43_wldev *dev,
+ 				      unsigned int new_channel)
+ {
+ 	struct ieee80211_channel *channel = dev->wl->hw->conf.chandef.chan;
+ 	enum nl80211_channel_type channel_type =
+ 		cfg80211_get_chandef_type(&dev->wl->hw->conf.chandef);
++	int err;
+ 
+ 	if (b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
+ 		if ((new_channel < 1) || (new_channel > 14))
+@@ -6781,7 +7445,10 @@ static int b43_nphy_op_switch_channel(struct b43_wldev *dev,
+ 			return -EINVAL;
+ 	}
+ 
+-	return b43_nphy_set_channel(dev, channel, channel_type);
++	err = b43_nphy_set_channel(dev, channel, channel_type);
++	if (!err)
++		b43_nphy_rev13_recal(dev);
++	return err;
+ }
+ 
+ static unsigned int b43_nphy_op_get_default_chan(struct b43_wldev *dev)
+-- 
+2.53.0
+
