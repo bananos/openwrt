@@ -209,6 +209,7 @@ static inline void wl_cfg80211_ssid_changed(struct wl_cfg *cfg, struct wl_if *if
 					    int len) { }
 static inline void wl_cfg80211_event(struct wl_cfg *cfg, struct wl_if *ifp,
 				     const struct wl_cfg_event *ev) { }
+static inline void wl_cfg80211_if_down(struct wl_cfg *cfg, struct net_device *dev) { }
 #endif
 
 #endif
