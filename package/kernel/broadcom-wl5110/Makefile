@@ -126,17 +126,15 @@ endef
 
 define Package/b43-firmware-wl5110/description
  The b43 microcode and initial values (firmware 675.2101) embedded in the
- Broadcom wl 5.110.27.20012 driver, cut from the same ASUS RT-N12 D1 firmware
- image as kmod-brcm-wl5110, at build time (b43-fwcutter has no table for this
- driver). Selected through "b43 firmware version" in kmod-b43, which then
- installs no firmware of its own. With "Remove unnecessary firmware files" set
- there, only the files b43 loads for the chosen PHY types and core revisions
- are kept.
+ Broadcom wl 5.110.27.20012 driver, cut by b43-fwcutter at build time from the
+ same ASUS RT-N12 D1 firmware image as kmod-brcm-wl5110. Selected through
+ "b43 firmware version" in kmod-b43, which then installs no firmware of its
+ own; trimmed like kmod-b43's firmware ("Remove unnecessary firmware files").
 endef
 
 define Package/b43-firmware-wl5110/install
 	$(INSTALL_DIR) $(1)/lib/firmware/b43
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/b43fw/*.fw $(1)/lib/firmware/b43/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/b43fw/b43/*.fw $(1)/lib/firmware/b43/
 endef
 
 define Package/brcmwl5110
@@ -171,8 +169,11 @@ define Build/Prepare
 		$(PKG_BUILD_DIR)/sasquatch-$(SASQUATCH_VER)/squashfs-tools/sasquatch \
 		$(TARGET_CROSS)objcopy
 	$(CP) $(PKG_BUILD_DIR)/blob/wlc_core.o_shipped $(PKG_BUILD_DIR)/wl/
-	python3 -B -I ./scripts/wl2b43fw.py $(PKG_BUILD_DIR)/blob/wl.ko $(PKG_BUILD_DIR)/b43fw \
-		$(if $(CONFIG_B43_FW_SQUASH),"$(CONFIG_B43_FW_SQUASH_PHYTYPES)" "$(CONFIG_B43_FW_SQUASH_COREREVS)")
+	rm -rf $(PKG_BUILD_DIR)/b43fw; mkdir -p $(PKG_BUILD_DIR)/b43fw
+	b43-fwcutter -w $(PKG_BUILD_DIR)/b43fw $(PKG_BUILD_DIR)/blob/wl.ko
+	$(if $(CONFIG_B43_FW_SQUASH), \
+		b43-fwsquash.py "$(CONFIG_B43_FW_SQUASH_PHYTYPES)" "$(CONFIG_B43_FW_SQUASH_COREREVS)" \
+			$(PKG_BUILD_DIR)/b43fw/b43)
 	$(if $(CONFIG_BRCMWL5110_CAPTURE), \
 		python3 ./scripts/wl_hook.py $(PKG_BUILD_DIR)/blob/wlc_core.o_shipped \
 			$(PKG_BUILD_DIR)/wl/wlc_core.o_shipped $(WL_CAPTURE_HOOKS))
