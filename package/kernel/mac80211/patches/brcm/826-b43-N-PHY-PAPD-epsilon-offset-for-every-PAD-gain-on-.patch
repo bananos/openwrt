@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Wed, 2 Dec 2026 23:01:13 +0200
+Subject: [PATCH 826/826] b43: N-PHY: PAPD epsilon offset for every PAD gain on radio
+ 2057 rev 13
+
+The PAPD calibration on radio 2057 rev 13 knew the epsilon table offset
+only for PAD gain codes 7 and 8 (-1 and -4, read from wl) and turned the
+compensation off for any other code, so it was off on most channels.
+
+wl 5.110.27 computes it in wlc_phy_txpwr_papd_cal_run(): on radio 2057
+rev 13 at 2.4 GHz it is -31 + ~delta / 2, with delta from the PAD gain
+delta table (brcmsmac's -60 + 27 + eps_offset - (delta + 1) / 2 with an
+eps_offset of 2). With the rev 13 deltas this gives wl's -1 and -4 for
+codes 7 and 8. Use it for every code the gain search finds; code 14,
+where the search never clipped, still leaves the compensation off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/phy_n.c | 41 ++++++++++++-----------
+ 1 file changed, 22 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/phy_n.c b/drivers/net/wireless/broadcom/b43/phy_n.c
+index 0a161e0..84c0064 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_n.c
++++ b/drivers/net/wireless/broadcom/b43/phy_n.c
+@@ -5606,23 +5606,22 @@ static u16 b43_nphy_papd_gain_search(struct b43_wldev *dev, u8 core)
+ }
+ 
+ /*
+- * The epsilon table offset wl writes after the calibration, by the PAD gain
+- * found: scaffolding transcribed from wl 5.110 on the RT-N12 D1 (codes 7 and
+- * 8); brcmsmac derives it from a PAD gain delta table rev 13 lacks. Following
+- * the step between them to code 6 broke uploads, so other codes leave the
+- * compensation off. Returns false for them.
++ * The epsilon table offset after the calibration, by the PAD gain found:
++ * wl 5.110's wlc_phy_txpwr_papd_cal_run() on radio 2057 rev 13 at 2.4 GHz,
++ * -31 + ~delta / 2 with delta from the PAD gain delta table (brcmsmac's
++ * -60 + 27 + eps_offset - (delta + 1) / 2 with an eps_offset of 2). This gives
++ * wl's -1 for code 7 and -4 for code 8 seen on the RT-N12 D1. Returns false
++ * when the gain search never clipped (code 14, the start: nothing measured).
+  */
+-static bool b43_nphy_papd_eps_offset(u16 pad, s16 *offset)
++static bool b43_nphy_papd_eps_offset(struct b43_wldev *dev, u16 pad,
++				     s16 *offset)
+ {
+-	switch (pad) {
+-	case 7:
+-		*offset = -1;
+-		return true;
+-	case 8:
+-		*offset = -4;
+-		return true;
+-	}
+-	return false;
++	const s16 *delta = b43_ntab_get_rf_pwr_offset_table(dev);
++
++	if (!delta || pad >= 14)
++		return false;
++	*offset = -31 + (~(s32)delta[pad]) / 2;
++	return true;
+ }
+ 
+ /* brcmsmac wlc_phy_a4() for radio 2057 rev 13. MAC suspended by the caller. */
+@@ -5670,7 +5669,7 @@ static void b43_nphy_papd_cal_rev13(struct b43_wldev *dev)
+ 	}
+ 
+ 	for (core = 0; core < 2; core++)
+-		ok &= b43_nphy_papd_eps_offset(pad[core], &offset[core]);
++		ok &= b43_nphy_papd_eps_offset(dev, pad[core], &offset[core]);
+ 	if (ok) {
+ 		for (core = 0; core < 2; core++) {
+ 			b43_phy_maskset(dev, B43_NPHY_PAPD_EPS_ADJ(core), 0x007f,
+@@ -5680,14 +5679,18 @@ static void b43_nphy_papd_cal_rev13(struct b43_wldev *dev)
+ 			b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x2000);
+ 		}
+ 	} else {
+-		/* PAD gains wl was not seen with: compensation off */
++		/* nothing measured: compensation off */
+ 		for (core = 0; core < 2; core++) {
+ 			b43_phy_mask(dev, B43_NPHY_PAPD_EN(core), ~0x1);
+ 			b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x2000);
+ 		}
+ 	}
+-	b43dbg(dev->wl, "PAPD: PAD gains %u/%u, %s\n", pad[0], pad[1],
+-	       ok ? "on" : "off (offsets unknown)");
++	if (ok)
++		b43dbg(dev->wl, "PAPD: PAD gains %u/%u, offsets %d/%d, on\n",
++		       pad[0], pad[1], offset[0], offset[1]);
++	else
++		b43dbg(dev->wl, "PAPD: PAD gains %u/%u, off (nothing measured)\n",
++		       pad[0], pad[1]);
+ 
+ 	b43_phy_write(dev, B43_PHY_N(0x001), r1);
+ 	b43_nphy_int_pa_set_tx_dig_filters(dev);
+-- 
+2.53.0
+
