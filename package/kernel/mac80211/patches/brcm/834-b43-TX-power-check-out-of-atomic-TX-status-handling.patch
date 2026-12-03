@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 19:39:44 +0200
+Subject: [PATCH 834/834] b43: TX power check out of atomic TX status handling
+
+With TX statuses read in NAPI (previous patch), b43_handle_txstatus() called b43_phy_txpower_check() in softirq context; on N-PHY the recalc suspends the MAC, which may msleep(): "BUG: scheduling while atomic", then an oops and a reboot. It showed up as an occasional load failure and as UDP runs that passed no traffic. From atomic context the check is now queued to txpower_check_work, which runs it under b43_lock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/b43.h        |  2 ++
+ drivers/net/wireless/broadcom/b43/main.c       |  2 ++
+ drivers/net/wireless/broadcom/b43/phy_common.c | 13 +++++++++++++
+ drivers/net/wireless/broadcom/b43/phy_common.h |  2 ++
+ drivers/net/wireless/broadcom/b43/xmit.c       |  8 +++++++-
+ 5 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/b43.h b/drivers/net/wireless/broadcom/b43/b43.h
+index 313c550..61a3082 100644
+--- a/drivers/net/wireless/broadcom/b43/b43.h
++++ b/drivers/net/wireless/broadcom/b43/b43.h
+@@ -995,6 +995,8 @@ struct b43_wl {
+ 	 * This is scheduled when we determine that the actual TX output
+ 	 * power doesn't match what we want. */
+ 	struct work_struct txpower_adjust_work;
++	/* b43_phy_txpower_check() deferred from atomic TX status handling. */
++	struct work_struct txpower_check_work;
+ 
+ 	/* Packet transmit work */
+ 	struct work_struct tx_work;
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index 2b9ca63..36a74f3 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -5596,6 +5596,7 @@ out_unlock:
+ 	b43_unlock(wl);
+ out:
+ 	cancel_work_sync(&(wl->txpower_adjust_work));
++	cancel_work_sync(&(wl->txpower_check_work));
+ }
+ 
+ static int b43_op_beacon_set_tim(struct ieee80211_hw *hw,
+@@ -6200,6 +6201,7 @@ static struct b43_wl *b43_wireless_init(struct b43_bus_dev *dev)
+ 	spin_lock_init(&wl->beacon_lock);
+ 	INIT_WORK(&wl->beacon_update_trigger, b43_beacon_update_trigger_work);
+ 	INIT_WORK(&wl->txpower_adjust_work, b43_phy_txpower_adjust_work);
++	INIT_WORK(&wl->txpower_check_work, b43_phy_txpower_check_work);
+ 	INIT_WORK(&wl->tx_work, b43_tx_work);
+ 	init_dummy_netdev(&wl->napi_dev);
+ 	skb_queue_head_init(&wl->rx_batch);
+diff --git a/drivers/net/wireless/broadcom/b43/phy_common.c b/drivers/net/wireless/broadcom/b43/phy_common.c
+index b56bb58..e9bf915 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_common.c
++++ b/drivers/net/wireless/broadcom/b43/phy_common.c
+@@ -499,6 +499,19 @@ void b43_phy_txpower_adjust_work(struct work_struct *work)
+ 	b43_unlock(wl);
+ }
+ 
++void b43_phy_txpower_check_work(struct work_struct *work)
++{
++	struct b43_wl *wl = container_of(work, struct b43_wl,
++					 txpower_check_work);
++	struct b43_wldev *dev;
++
++	b43_lock(wl);
++	dev = wl->current_dev;
++	if (likely(dev && (b43_status(dev) >= B43_STAT_STARTED)))
++		b43_phy_txpower_check(dev, 0);
++	b43_unlock(wl);
++}
++
+ void b43_phy_txpower_check(struct b43_wldev *dev, unsigned int flags)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+diff --git a/drivers/net/wireless/broadcom/b43/phy_common.h b/drivers/net/wireless/broadcom/b43/phy_common.h
+index 3e6c542..056ec3e 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_common.h
++++ b/drivers/net/wireless/broadcom/b43/phy_common.h
+@@ -416,6 +416,8 @@ void b43_software_rfkill(struct b43_wldev *dev, bool blocked);
+  * 		See the docs below.
+  */
+ void b43_phy_txpower_check(struct b43_wldev *dev, unsigned int flags);
++struct work_struct;
++void b43_phy_txpower_check_work(struct work_struct *work);
+ /**
+  * enum b43_phy_txpower_check_flags - Flags for b43_phy_txpower_check()
+  *
+diff --git a/drivers/net/wireless/broadcom/b43/xmit.c b/drivers/net/wireless/broadcom/b43/xmit.c
+index ce13ed3..2da1606 100644
+--- a/drivers/net/wireless/broadcom/b43/xmit.c
++++ b/drivers/net/wireless/broadcom/b43/xmit.c
+@@ -1192,7 +1192,13 @@ void b43_handle_txstatus(struct b43_wldev *dev,
+ 	else
+ 		b43_dma_handle_txstatus(dev, status);
+ 
+-	b43_phy_txpower_check(dev, 0);
++	/* The check may sleep (MAC suspend): from NAPI or with BH off, leave it to a work. */
++	if (in_softirq() || in_irq()) {
++		if (time_after_eq(jiffies, dev->phy.next_txpwr_check_time))
++			ieee80211_queue_work(dev->wl->hw, &dev->wl->txpower_check_work);
++	} else {
++		b43_phy_txpower_check(dev, 0);
++	}
+ }
+ 
+ /* Fill out the mac80211 TXstatus report based on the b43-specific
+-- 
+2.53.0
+
