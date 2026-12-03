@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 10:30:30 +0200
+Subject: [PATCH 831/831] b43: RTS/CTS before TX A-MPDUs on 20 MHz channels too
+
+ampdu_rts=2, the new default, sends RTS/CTS before every TX A-MPDU, not only on a 40 MHz channel: a collision then costs the RTS, not the A-MPDU. Download on a busy channel 6 HT20, one boot, two interleaved rounds: 7.7 / 11.7 Mbit/s without, 16.0 / 16.2 with. ampdu_rts=1 keeps RTS for 40 MHz only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/xmit.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/xmit.c b/drivers/net/wireless/broadcom/b43/xmit.c
+index 36c95f6..ce13ed3 100644
+--- a/drivers/net/wireless/broadcom/b43/xmit.c
++++ b/drivers/net/wireless/broadcom/b43/xmit.c
+@@ -90,9 +90,9 @@ static bool b43_tx_rate_is_40mhz(struct b43_wldev *dev,
+ 	return (t->flags & IEEE80211_TX_RC_40_MHZ_WIDTH) && b43_is_40mhz(dev);
+ }
+ 
+-static int modparam_ampdu_rts = 1;
++static int modparam_ampdu_rts = 2;
+ module_param_named(ampdu_rts, modparam_ampdu_rts, int, 0644);
+-MODULE_PARM_DESC(ampdu_rts, "RTS/CTS before each TX A-MPDU on a 40 MHz channel (1, default) or not (0)");
++MODULE_PARM_DESC(ampdu_rts, "RTS/CTS before each TX A-MPDU: 2 on every channel (default), 1 only on a 40 MHz channel, 0 never");
+ 
+ static bool b43_tx_rate_is_ht(struct b43_wldev *dev,
+ 			      const struct ieee80211_tx_rate *t)
+@@ -797,15 +797,16 @@ int b43_generate_txhdr(struct b43_wldev *dev,
+ 	}
+ 
+ 	/*
+-	 * RTS/CTS before an A-MPDU on a 40 MHz channel, as wl does (its
+-	 * microcode counters: one RTS per A-MPDU): a collision then costs the
+-	 * RTS, not the A-MPDU. Without it about 45% of 40 MHz A-MPDUs got no
+-	 * block ack here, with it 25% (download 12 -> 17 Mbit/s).
++	 * RTS/CTS before an A-MPDU, as wl does (its microcode counters: one
++	 * RTS per A-MPDU): a collision then costs the RTS, not the A-MPDU.
++	 * Without it about 45% of 40 MHz A-MPDUs got no block ack here, with
++	 * it 25% (download 12 -> 17 Mbit/s); at 20 MHz download went from
++	 * 8-12 to ~16 Mbit/s on a busy channel 6.
+ 	 * mac80211 cannot compute the durations of MCS frames, so they are
+ 	 * computed here: SIFS, CTS (24 Mbit/s), SIFS, the PPDU, SIFS, BA.
+ 	 */
+ 	if (ht && ampdu && ampdu->first && modparam_ampdu_rts &&
+-	    phy->chandef && b43_is_40mhz(dev) &&
++	    phy->chandef && (b43_is_40mhz(dev) || modparam_ampdu_rts == 2) &&
+ 	    dev->fw.hdr_format == B43_FW_HDR_598) {
+ 		struct ieee80211_rts *rts =
+ 			(struct ieee80211_rts *)txhdr->format_598.rts_frame;
+-- 
+2.53.0
+
