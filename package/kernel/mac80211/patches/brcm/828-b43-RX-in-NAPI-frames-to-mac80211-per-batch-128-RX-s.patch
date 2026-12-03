@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 03:59:20 +0200
+Subject: [PATCH 828/828] b43: RX in NAPI, frames to mac80211 per batch, 128 RX slots
+
+On the RT-N12 D1 (BCM5357, MIPS 74K at 300 MHz) a forwarded upload was
+CPU-bound at ~27 Mbit/s, where wl 5.110 forwards ~60 at the same load.
+The 74K's counters show why: per forwarded packet b43 took ~113k cycles
+and ~900 I-cache misses (17k instructions, IPC 0.15), wl ~53k cycles and
+~315 misses. The interrupt thread, its wakeups and wl->mutex added to
+that per batch.
+
+RX now runs in NAPI, as wl does: the hard IRQ handler masks the RX DMA
+interrupt (DMA0 IRQ mask) and schedules the poll, and wakes the thread
+only for other reasons; the poll takes up to budget frames off the ring,
+hands them to mac80211 (ieee80211_rx) after the ring walk, and unmasks
+when the ring is empty (the reason register latches frames that came in
+between). The NAPI context sits on a dummy netdev; it is enabled when the
+core starts and disabled after free_irq() when it stops, and removed
+before the hw is freed. SDIO and PIO keep the thread path.
+
+The RX ring grows from 32 to 128 slots: with less CPU per frame, a
+32-slot ring overran on the A-MPDUs of a client (64 MPDUs), and TCP saw
+the drops as loss.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/b43.h  | 15 +++++
+ drivers/net/wireless/broadcom/b43/dma.c  | 22 +++++++
+ drivers/net/wireless/broadcom/b43/dma.h  |  3 +-
+ drivers/net/wireless/broadcom/b43/main.c | 82 ++++++++++++++++++++++--
+ drivers/net/wireless/broadcom/b43/xmit.c |  5 +-
+ 5 files changed, 119 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/b43.h b/drivers/net/wireless/broadcom/b43/b43.h
+index ea21c50..a96c7a1 100644
+--- a/drivers/net/wireless/broadcom/b43/b43.h
++++ b/drivers/net/wireless/broadcom/b43/b43.h
+@@ -29,6 +29,8 @@
+ /* MMIO offsets */
+ #define B43_MMIO_DMA0_REASON		0x20
+ #define B43_MMIO_DMA0_IRQ_MASK		0x24
++/* DMA0 (RX) interrupt events: errors, descriptor underrun, RX done */
++#define B43_DMA0_IRQ_MASK_DEF		0x0001FC00
+ #define B43_MMIO_DMA1_REASON		0x28
+ #define B43_MMIO_DMA1_IRQ_MASK		0x2C
+ #define B43_MMIO_DMA2_REASON		0x30
+@@ -872,6 +874,8 @@ struct b43_wldev {
+ 	/* Reason code of the last interrupt. */
+ 	u32 irq_reason;
+ 	u32 dma_reason[6];
++	/* RX descriptor underrun seen by the hard IRQ handler (NAPI RX) */
++	bool rx_uflow;
+ 	/* The currently active generic-interrupt mask. */
+ 	u32 irq_mask;
+ 
+@@ -923,6 +927,17 @@ struct b43_wl {
+ 	/* Hard-IRQ spinlock. This lock protects things used in the hard-IRQ
+ 	 * handler, only. This basically is just the IRQ mask register. */
+ 	spinlock_t hardirq_lock;
++	/* RX in NAPI (softirq), as wl does: the hard IRQ handler masks the
++	 * RX DMA interrupt and schedules the poll, which hands the frames to
++	 * mac80211 and unmasks it when the ring is empty. The dummy netdev
++	 * only carries the NAPI context. */
++	struct net_device napi_dev;
++	struct napi_struct napi;
++	bool rx_napi;		/* NAPI RX in use (DMA, not SDIO) */
++	/* Frames taken off the RX ring in this poll, handed to mac80211 as
++	 * a batch after the ring walk: the CPU's 32 KB I-cache keeps one
++	 * stage's code (DMA ring, mac80211, network stack) warm per batch */
++	struct sk_buff_head rx_batch;
+ 
+ 	/* Set this if we call ieee80211_register_hw() and check if we call
+ 	 * ieee80211_unregister_hw(). */
+diff --git a/drivers/net/wireless/broadcom/b43/dma.c b/drivers/net/wireless/broadcom/b43/dma.c
+index fbd784a..c1a6a88 100644
+--- a/drivers/net/wireless/broadcom/b43/dma.c
++++ b/drivers/net/wireless/broadcom/b43/dma.c
+@@ -1931,6 +1931,28 @@ void b43_dma_handle_rx_overflow(struct b43_dmaring *ring)
+ 	ring->ops->set_current_rxslot(ring, previous_slot);
+ }
+ 
++/* RX for the NAPI poll: at most budget frames; returns how many. */
++int b43_dma_rx_budget(struct b43_dmaring *ring, int budget)
++{
++	const struct b43_dma_ops *ops = ring->ops;
++	int slot, current_slot;
++	int done = 0;
++
++	current_slot = ops->get_current_rxslot(ring);
++	slot = ring->current_slot;
++	while (slot != current_slot && done < budget) {
++		dma_rx(ring, &slot);	/* moves slot past extra buffers only */
++		slot = next_slot(ring, slot);
++		update_max_used_slots(ring, ++done);
++		if (slot == current_slot)	/* more arrived meanwhile? */
++			current_slot = ops->get_current_rxslot(ring);
++	}
++	wmb();
++	ops->set_current_rxslot(ring, slot);
++	ring->current_slot = slot;
++	return done;
++}
++
+ void b43_dma_rx(struct b43_dmaring *ring)
+ {
+ 	const struct b43_dma_ops *ops = ring->ops;
+diff --git a/drivers/net/wireless/broadcom/b43/dma.h b/drivers/net/wireless/broadcom/b43/dma.h
+index 49ce5a6..ff4b96c 100644
+--- a/drivers/net/wireless/broadcom/b43/dma.h
++++ b/drivers/net/wireless/broadcom/b43/dma.h
+@@ -170,7 +170,7 @@ struct b43_dmadesc_generic {
+ 
+ /* DMA engine tuning knobs */
+ #define B43_TXRING_SLOTS		256
+-#define B43_RXRING_SLOTS		32
++#define B43_RXRING_SLOTS		128
+ extern int b43_modparam_rx_slots;
+ #define B43_DMA0_RX_FW598_BUFSIZE	(B43_DMA0_RX_FW598_FO + IEEE80211_MAX_FRAME_LEN)
+ #define B43_DMA0_RX_FW351_BUFSIZE	(B43_DMA0_RX_FW351_FO + IEEE80211_MAX_FRAME_LEN)
+@@ -319,6 +319,7 @@ bool b43_dma_tx_idle(struct b43_wldev *dev);
+ void b43_dma_handle_rx_overflow(struct b43_dmaring *ring);
+ 
+ void b43_dma_rx(struct b43_dmaring *ring);
++int b43_dma_rx_budget(struct b43_dmaring *ring, int budget);
+ 
+ void b43_dma_direct_fifo_rx(struct b43_wldev *dev,
+ 			    unsigned int engine_index, bool enable);
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index 12ddb1f..757a421 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -2215,6 +2215,22 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
+ 	b43_write32(dev, B43_MMIO_DMA5_REASON, dev->dma_reason[5]);
+ */
+ 
++	/* RX goes to the NAPI poll: mask the RX DMA interrupt until the poll
++	 * has emptied the ring; wake the thread only for anything else */
++	if (dev->wl->rx_napi &&
++	    (dev->dma_reason[0] & (B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW))) {
++		if (dev->dma_reason[0] & B43_DMAIRQ_RDESC_UFLOW)
++			dev->rx_uflow = true;
++		dev->dma_reason[0] &= ~(B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW);
++		b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, B43_DMA0_IRQ_MASK_DEF &
++			    ~(B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW));
++		napi_schedule(&dev->wl->napi);
++		if (!(reason & ~B43_IRQ_DMA) && !dev->dma_reason[0] &&
++		    !dev->dma_reason[1] && !dev->dma_reason[2] &&
++		    !dev->dma_reason[3] && !dev->dma_reason[4])
++			return IRQ_HANDLED;
++	}
++
+ 	/* Disable IRQs on the device. The IRQ thread handler will re-enable them. */
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, 0);
+ 	/* Save the reason bitmasks for the IRQ thread handler. */
+@@ -2223,6 +2239,40 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++/* NAPI poll: RX in softirq. */
++static int b43_napi_poll(struct napi_struct *napi, int budget)
++{
++	struct b43_wl *wl = container_of(napi, struct b43_wl, napi);
++	struct b43_wldev *dev = wl->current_dev;
++	struct sk_buff *skb;
++	unsigned long flags;
++	int done;
++
++	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
++		napi_complete(napi);
++		return 0;
++	}
++	if (unlikely(dev->rx_uflow)) {
++		dev->rx_uflow = false;
++		if (B43_DEBUG)
++			b43warn(wl, "RX descriptor underrun\n");
++		b43_dma_handle_rx_overflow(dev->dma.rx_ring);
++	}
++	done = b43_dma_rx_budget(dev->dma.rx_ring, budget);
++	while ((skb = __skb_dequeue(&wl->rx_batch)))
++		ieee80211_rx(wl->hw, skb);
++	if (done < budget && napi_complete_done(napi, done)) {
++		/* frames that came after the ring check latch the reason
++		 * register and raise the interrupt again when unmasked */
++		spin_lock_irqsave(&wl->hardirq_lock, flags);
++		if (b43_status(dev) >= B43_STAT_STARTED)
++			b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK,
++				    B43_DMA0_IRQ_MASK_DEF);
++		spin_unlock_irqrestore(&wl->hardirq_lock, flags);
++	}
++	return done;
++}
++
+ /* Interrupt handler top-half. This runs with interrupts disabled. */
+ static irqreturn_t b43_interrupt_handler(int irq, void *dev_id)
+ {
+@@ -3519,7 +3569,7 @@ static int b43_chip_init(struct b43_wldev *dev)
+ 		b43_write32(dev, 0x018C, 0x02000000);
+ 	}
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_REASON, 0x00004000);
+-	b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, 0x0001FC00);
++	b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, B43_DMA0_IRQ_MASK_DEF);
+ 	b43_write32(dev, B43_MMIO_DMA1_IRQ_MASK, 0x0000DC00);
+ 	b43_write32(dev, B43_MMIO_DMA2_IRQ_MASK, 0x0000DC00);
+ 	b43_write32(dev, B43_MMIO_DMA3_IRQ_MASK, 0x0001DC00);
+@@ -4693,6 +4743,11 @@ redo:
+ 		b43_sdio_free_irq(dev);
+ 	else
+ 		free_irq(dev->dev->irq, dev);
++	/* No new polls (IRQ gone); wait for a running one */
++	if (wl->rx_napi) {
++		napi_disable(&wl->napi);
++		wl->rx_napi = false;
++	}
+ 	mutex_lock(&wl->mutex);
+ 	dev = wl->current_dev;
+ 	if (!dev)
+@@ -4737,12 +4792,19 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
+ 			goto out;
+ 		}
+ 	} else {
++		dev->wl->rx_napi = !b43_using_pio_transfers(dev);
++		dev->rx_uflow = false;
++		if (dev->wl->rx_napi)
++			napi_enable(&dev->wl->napi);
+ 		err = request_threaded_irq(dev->dev->irq, b43_interrupt_handler,
+ 					   b43_interrupt_thread_handler,
+ 					   IRQF_SHARED, KBUILD_MODNAME, dev);
+ 		if (err) {
+ 			b43err(dev->wl, "Cannot request IRQ-%d\n",
+ 			       dev->dev->irq);
++			if (dev->wl->rx_napi)
++				napi_disable(&dev->wl->napi);
++			dev->wl->rx_napi = false;
+ 			goto out;
+ 		}
+ 	}
+@@ -5944,6 +6006,13 @@ static int b43_one_core_attach(struct b43_bus_dev *dev, struct b43_wl *wl)
+ 	(pdev->subsystem_vendor == PCI_VENDOR_ID_##_subvendor) &&	\
+ 	(pdev->subsystem_device == _subdevice)				)
+ 
++/* Free the ieee80211_hw (and with it wl) after removing the NAPI context. */
++static void b43_wl_free(struct b43_wl *wl)
++{
++	netif_napi_del(&wl->napi);
++	ieee80211_free_hw(wl->hw);
++}
++
+ #ifdef CPTCFG_B43_SSB
+ static void b43_sprom_fixup(struct ssb_bus *bus)
+ {
+@@ -5971,10 +6040,8 @@ static void b43_sprom_fixup(struct ssb_bus *bus)
+ 
+ static void b43_wireless_exit(struct b43_bus_dev *dev, struct b43_wl *wl)
+ {
+-	struct ieee80211_hw *hw = wl->hw;
+-
+ 	ssb_set_devtypedata(dev->sdev, NULL);
+-	ieee80211_free_hw(hw);
++	b43_wl_free(wl);
+ }
+ #endif
+ 
+@@ -6030,6 +6097,9 @@ static struct b43_wl *b43_wireless_init(struct b43_bus_dev *dev)
+ 	INIT_WORK(&wl->beacon_update_trigger, b43_beacon_update_trigger_work);
+ 	INIT_WORK(&wl->txpower_adjust_work, b43_phy_txpower_adjust_work);
+ 	INIT_WORK(&wl->tx_work, b43_tx_work);
++	init_dummy_netdev(&wl->napi_dev);
++	skb_queue_head_init(&wl->rx_batch);
++	netif_napi_add(&wl->napi_dev, &wl->napi, b43_napi_poll, 64);
+ 
+ 	/* Initialize queues and flags. */
+ 	for (queue_num = 0; queue_num < B43_QOS_QUEUE_NUM; queue_num++) {
+@@ -6078,7 +6148,7 @@ static int b43_bcma_probe(struct bcma_device *core)
+ 	return err;
+ 
+ bcma_err_wireless_exit:
+-	ieee80211_free_hw(wl->hw);
++	b43_wl_free(wl);
+ bcma_out:
+ 	kfree(dev);
+ 	return err;
+@@ -6108,7 +6178,7 @@ static void b43_bcma_remove(struct bcma_device *core)
+ 	b43_rng_exit(wl);
+ 
+ 	b43_leds_unregister(wl);
+-	ieee80211_free_hw(wl->hw);
++	b43_wl_free(wl);
+ 	kfree(wldev->dev);
+ }
+ 
+diff --git a/drivers/net/wireless/broadcom/b43/xmit.c b/drivers/net/wireless/broadcom/b43/xmit.c
+index 71debc1..36c95f6 100644
+--- a/drivers/net/wireless/broadcom/b43/xmit.c
++++ b/drivers/net/wireless/broadcom/b43/xmit.c
+@@ -1151,7 +1151,10 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
+ 	}
+ 
+ 	memcpy(IEEE80211_SKB_RXCB(skb), &status, sizeof(status));
+-	ieee80211_rx_ni(dev->wl->hw, skb);
++	if (dev->wl->rx_napi)
++		__skb_queue_tail(&dev->wl->rx_batch, skb);	/* NAPI poll */
++	else
++		ieee80211_rx_ni(dev->wl->hw, skb);
+ 
+ #if B43_DEBUG
+ 	dev->rx_count++;
+-- 
+2.53.0
+

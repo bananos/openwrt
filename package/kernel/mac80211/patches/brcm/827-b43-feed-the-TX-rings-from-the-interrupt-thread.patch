@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 03:59:20 +0200
+Subject: [PATCH 827/827] b43: feed the TX rings from the interrupt thread
+
+b43_op_tx() queued tx_work for every frame, and every TX status queued
+it again: a wakeup and two context switches per frame, the router's CPU
+limit when it sends. While frames are in flight their TX status now
+feeds the rings at the end of the interrupt thread (b43_tx_drain);
+b43_op_tx() wakes tx_work only when no frame is in flight (wl->tx_busy,
+with a barrier pairing against the thread's update), and the periodic
+work kicks a queue left stalled with empty rings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/b43.h  |  7 +++
+ drivers/net/wireless/broadcom/b43/dma.c  | 18 +++++-
+ drivers/net/wireless/broadcom/b43/dma.h  |  1 +
+ drivers/net/wireless/broadcom/b43/main.c | 75 ++++++++++++++++++++----
+ 4 files changed, 86 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/b43.h b/drivers/net/wireless/broadcom/b43/b43.h
+index 8f8a160..ea21c50 100644
+--- a/drivers/net/wireless/broadcom/b43/b43.h
++++ b/drivers/net/wireless/broadcom/b43/b43.h
+@@ -981,6 +981,13 @@ struct b43_wl {
+ 	bool tx_queue_stopped[B43_QOS_QUEUE_NUM];
+ 	/* Stopped by b43_op_tx() at B43_TXQ_MAX queued frames */
+ 	bool tx_queue_full[B43_QOS_QUEUE_NUM];
++	/* DMA TX frames in flight: their TX status will feed the rings (in
++	 * the interrupt thread), so b43_op_tx() need not wake tx_work.
++	 * Written under wl->mutex. */
++	bool tx_busy;
++	/* A TX status freed ring room: drain the queues at the end of the
++	 * interrupt thread */
++	bool tx_drain;
+ 
+ 	/* firmware loading work */
+ 	struct work_struct firmware_load;
+diff --git a/drivers/net/wireless/broadcom/b43/dma.c b/drivers/net/wireless/broadcom/b43/dma.c
+index 19ee20e..fbd784a 100644
+--- a/drivers/net/wireless/broadcom/b43/dma.c
++++ b/drivers/net/wireless/broadcom/b43/dma.c
+@@ -1643,7 +1643,7 @@ void b43_dma_tx_wake(struct b43_wldev *dev, u8 queue_prio)
+ 		dev->wl->tx_queue_stopped[queue_prio] = 0;
+ 	else
+ 		ieee80211_wake_queue(dev->wl->hw, queue_prio);
+-	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
++	dev->wl->tx_drain = true;
+ }
+ 
+ void b43_dma_handle_txstatus(struct b43_wldev *dev,
+@@ -1810,8 +1810,20 @@ void b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 			b43dbg(dev->wl, "Woke up TX ring %d\n", ring->index);
+ 		}
+ 	}
+-	/* Add work to the queue. */
+-	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
++	/* The interrupt thread feeds the rings after the TX status */
++	dev->wl->tx_drain = true;
++}
++
++/* Whether no TX ring holds a frame (under wl->mutex) */
++bool b43_dma_tx_idle(struct b43_wldev *dev)
++{
++	struct b43_dma *dma = &dev->dma;
++
++	return !dma->tx_ring_AC_BK->used_slots &&
++	       !dma->tx_ring_AC_BE->used_slots &&
++	       !dma->tx_ring_AC_VI->used_slots &&
++	       !dma->tx_ring_AC_VO->used_slots &&
++	       !dma->tx_ring_mcast->used_slots;
+ }
+ 
+ static void dma_rx(struct b43_dmaring *ring, int *slot)
+diff --git a/drivers/net/wireless/broadcom/b43/dma.h b/drivers/net/wireless/broadcom/b43/dma.h
+index bc41bb5..49ce5a6 100644
+--- a/drivers/net/wireless/broadcom/b43/dma.h
++++ b/drivers/net/wireless/broadcom/b43/dma.h
+@@ -314,6 +314,7 @@ int b43_dma_ampdu_complete(struct b43_wldev *dev,
+ 			   const struct b43_txstatus *status,
+ 			   struct sk_buff_head *mpdus);
+ void b43_dma_tx_wake(struct b43_wldev *dev, u8 queue_prio);
++bool b43_dma_tx_idle(struct b43_wldev *dev);
+ 
+ void b43_dma_handle_rx_overflow(struct b43_dmaring *ring);
+ 
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index b502864..12ddb1f 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -2054,6 +2054,9 @@ out:
+ 			B43_DEBUGIRQ_REASON_REG, B43_DEBUGIRQ_ACK);
+ }
+ 
++static void b43_tx_drain(struct b43_wl *wl, struct b43_wldev *dev);
++static void b43_tx_busy_update(struct b43_wl *wl, struct b43_wldev *dev);
++
+ static void b43_do_interrupt_thread(struct b43_wldev *dev)
+ {
+ 	u32 reason;
+@@ -2136,6 +2139,14 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
+ 
+ 	if (reason & B43_IRQ_TX_OK)
+ 		handle_irq_transmit_status(dev);
++	/* Feed the rings from here while frames are in flight: waking
++	 * tx_work for every frame cost a wakeup and two context switches
++	 * per frame, the router's CPU limit on TX */
++	if (dev->wl->tx_drain && !b43_using_pio_transfers(dev)) {
++		dev->wl->tx_drain = false;
++		b43_tx_busy_update(dev->wl, dev);
++		b43_tx_drain(dev->wl, dev);
++	}
+ 
+ 	/* Re-enable interrupts on the device by restoring the current interrupt mask. */
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
+@@ -3616,6 +3627,21 @@ static void do_periodic_work(struct b43_wldev *dev)
+ 	if (state % 2 == 0)
+ 		b43_periodic_every30sec(dev);
+ 	b43_periodic_every15sec(dev);
++
++	/* Safety net for the TX feeding from the TX status path: frames
++	 * left queued with nothing on the rings */
++	if (!b43_using_pio_transfers(dev) && b43_dma_tx_idle(dev)) {
++		int q;
++
++		for (q = 0; q < B43_QOS_QUEUE_NUM; q++) {
++			if (skb_queue_len(&dev->wl->tx_queue[q])) {
++				b43dbg(dev->wl, "TX queue %d stalled, kicking\n", q);
++				dev->wl->tx_busy = false;
++				ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
++				break;
++			}
++		}
++	}
+ }
+ 
+ /* Periodic work locking policy:
+@@ -3778,22 +3804,25 @@ static int b43_rng_init(struct b43_wl *wl)
+ 	return err;
+ }
+ 
+-static void b43_tx_work(struct work_struct *work)
++/* Whether TX status will come for frames on the rings; b43_op_tx() wakes
++ * tx_work only without. Pairs with the barrier there: tx_busy is written
++ * before the queues are looked at again. */
++static void b43_tx_busy_update(struct b43_wl *wl, struct b43_wldev *dev)
++{
++	WRITE_ONCE(wl->tx_busy, !b43_using_pio_transfers(dev) &&
++				!b43_dma_tx_idle(dev));
++	smp_mb();
++}
++
++/* Hand queued frames to the rings, under wl->mutex */
++static void b43_tx_drain(struct b43_wl *wl, struct b43_wldev *dev)
+ {
+-	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
+-	struct b43_wldev *dev;
+ 	struct sk_buff *skb;
+ 	int queue_num;
+ 	int err = 0;
+ 
+-	mutex_lock(&wl->mutex);
+-	dev = wl->current_dev;
+-	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
+-		mutex_unlock(&wl->mutex);
+-		return;
+-	}
+-
+ 	for (queue_num = 0; queue_num < B43_QOS_QUEUE_NUM; queue_num++) {
++		err = 0;
+ 		while (skb_queue_len(&wl->tx_queue[queue_num])) {
+ 			/* The frames of a TX block ack session go in A-MPDUs */
+ 			err = b43_ampdu_tx(dev, &wl->tx_queue[queue_num],
+@@ -3831,6 +3860,22 @@ static void b43_tx_work(struct work_struct *work)
+ 			ieee80211_wake_queue(wl->hw, queue_num);
+ 		}
+ 	}
++	b43_tx_busy_update(wl, dev);
++}
++
++static void b43_tx_work(struct work_struct *work)
++{
++	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
++	struct b43_wldev *dev;
++
++	mutex_lock(&wl->mutex);
++	dev = wl->current_dev;
++	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
++		WRITE_ONCE(wl->tx_busy, false);
++		mutex_unlock(&wl->mutex);
++		return;
++	}
++	b43_tx_drain(wl, dev);
+ 
+ #if B43_DEBUG
+ 	dev->tx_count++;
+@@ -3861,7 +3906,11 @@ static void b43_op_tx(struct ieee80211_hw *hw,
+ 		ieee80211_stop_queue(wl->hw, skb->queue_mapping);
+ 	}
+ 	if (!wl->tx_queue_stopped[skb->queue_mapping]) {
+-		ieee80211_queue_work(wl->hw, &wl->tx_work);
++		/* With frames in flight, their TX status feeds the rings
++		 * (b43_tx_busy_update() pairs with this barrier) */
++		smp_mb();
++		if (!READ_ONCE(wl->tx_busy))
++			ieee80211_queue_work(wl->hw, &wl->tx_work);
+ 	} else {
+ 		ieee80211_stop_queue(wl->hw, skb->queue_mapping);
+ 	}
+@@ -4698,7 +4747,9 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
+ 		}
+ 	}
+ 
+-	/* We are ready to run. */
++	/* We are ready to run. Rings are empty: TX starts from tx_work */
++	dev->wl->tx_busy = false;
++	dev->wl->tx_drain = false;
+ 	ieee80211_wake_queues(dev->wl->hw);
+ 	b43_set_status(dev, B43_STAT_STARTED);
+ 
+-- 
+2.53.0
+

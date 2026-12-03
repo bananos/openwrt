@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 03:59:20 +0200
+Subject: [PATCH 829/829] b43: mac80211's fast TX path, A-MPDUs for flows of short
+ frames too
+
+SUPPORT_FAST_XMIT: mac80211 sends data frames to an authorized station
+through its fast path (header from a template, no TX handler chain),
+much less code per frame for the 74K's 32 KB I-cache: the TCP ACKs of a
+forwarded upload went from ~890 to ~770 I-cache misses per data packet.
+Its A-MPDU flag, rate control, sequence numbers and CCMP PN (b43 keys
+use GENERATE_IV) are what b43 relied on from the slow path.
+
+ampdu_tx=2, the new default, also takes a block ack session for a flow
+of short frames: with RX in NAPI and the rings fed from the TX status,
+an upload's aggregated ACKs cost far less CPU and airtime than one frame
+each (b43 IRQs 1600/s -> 500/s, ~40 instead of ~29 Mbit/s before the
+larger RX ring). ampdu_tx=1 keeps the old rule.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/ampdu.c | 9 +++++++--
+ drivers/net/wireless/broadcom/b43/main.c  | 3 +++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/ampdu.c b/drivers/net/wireless/broadcom/b43/ampdu.c
+index 616dabe..1a2842f 100644
+--- a/drivers/net/wireless/broadcom/b43/ampdu.c
++++ b/drivers/net/wireless/broadcom/b43/ampdu.c
+@@ -21,9 +21,9 @@
+ 
+ /* Driver retransmissions of a member not acknowledged; after
+  * B43_AMPDU_TX_RR_LIMIT of them its A-MPDU goes at the fallback rate. */
+-static int modparam_ampdu_tx = 1;
++static int modparam_ampdu_tx = 2;
+ module_param_named(ampdu_tx, modparam_ampdu_tx, int, 0444);
+-MODULE_PARM_DESC(ampdu_tx, "Send A-MPDUs on 802.11n (1, default) or not (0)");
++MODULE_PARM_DESC(ampdu_tx, "Send A-MPDUs on 802.11n: 2 for every flow (default), 1 not for flows of short frames (TCP ACKs), 0 never");
+ 
+ /* A data frame this long or longer carries bulk payload */
+ #define B43_AMPDU_BULK_LEN		500
+@@ -104,6 +104,11 @@ static u8 b43_ampdu_ndelim(unsigned int mpdu, unsigned int spacing)
+  * which costs more than half of an upload's rate. */
+ static bool b43_ampdu_flow_brief(const struct b43_ampdu_tx_tid *t)
+ {
++	/* With RX in NAPI and the TX rings fed from the TX status, the
++	 * aggregated ACKs of an upload cost far less CPU and airtime than
++	 * one frame each: 2 (default) aggregates them too */
++	if (modparam_ampdu_tx == 2)
++		return false;
+ 	return t->brief + t->bulk >= B43_AMPDU_CLASSIFY_SPAN / 4 &&
+ 	       t->bulk * 8 < t->brief;
+ }
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index 757a421..7eb1430 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -6062,6 +6062,9 @@ static struct b43_wl *b43_wireless_init(struct b43_bus_dev *dev)
+ 
+ 	/* fill hw info */
+ 	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
++	/* mac80211's fast TX path: far less code per frame (the TCP ACKs of
++	 * a forwarded upload), which matters with the 74K's 32 KB I-cache */
++	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+ 	ieee80211_hw_set(hw, SIGNAL_DBM);
+ 	ieee80211_hw_set(hw, MFP_CAPABLE);
+ 	hw->wiphy->interface_modes =
+-- 
+2.53.0
+
