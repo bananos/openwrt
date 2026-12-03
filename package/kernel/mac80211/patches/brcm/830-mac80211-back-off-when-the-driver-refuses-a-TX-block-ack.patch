@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 04:00:00 +0200
+Subject: [PATCH 830/830] mac80211: back off when the driver refuses a TX block
+ ack session
+
+Rate control asks for a TX block ack session on every data frame of a
+TID without one. When the driver refuses it at IEEE80211_AMPDU_TX_START,
+nothing limited the next attempt: each frame queued the BA session work,
+which waits for an RCU grace period (synchronize_net()) and calls into
+the driver again. b43 refuses sessions for flows of short frames
+(ampdu_tx=1), so an upload paid this for every TCP ACK.
+
+Count a refusal like failed ADDBA requests, so the burst limiter holds
+further attempts back, for 2 s rather than the limiter's 15.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -493,6 +493,13 @@
+ 		       "BA request denied - HW unavailable for %pM tid %d\n",
+ 		       sta->sta.addr, tid);
+ 		spin_lock_bh(&sta->lock);
++		/* Back off as after failed requests: rate control asks again
++		 * on every frame, and each attempt costs this work, an RCU
++		 * grace period and the driver's lock. Retry in 2 s. */
++		if (sta->ampdu_mlme.addba_req_num[tid] <= HT_AGG_BURST_RETRIES)
++			sta->ampdu_mlme.addba_req_num[tid] = HT_AGG_BURST_RETRIES + 1;
++		sta->ampdu_mlme.last_addba_req_time[tid] =
++			jiffies - HT_AGG_RETRIES_PERIOD + 2 * HZ;
+ 		ieee80211_agg_splice_packets(sdata, tid_tx, tid);
+ 		ieee80211_assign_tid_tx(sta, tid, NULL);
+ 		ieee80211_agg_splice_finish(sdata, tid);
