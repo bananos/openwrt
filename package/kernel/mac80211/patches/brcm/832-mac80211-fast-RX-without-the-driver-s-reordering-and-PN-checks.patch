@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 13:00:00 +0200
+Subject: [PATCH 832/832] mac80211: fast RX without the driver's reordering and
+ PN checks
+
+Fast RX needs a driver that reorders, checks duplicates and PNs and, in AP
+mode, tracks power save (AP_LINK_PS). b43 does none of these, so every
+frame took the full RX handler chain, too much code per frame for a 74K's
+32 KB I-cache when forwarding.
+
+Without those driver features, fast RX now takes a QoS data frame when
+mac80211 itself can do what the slow path would do at that point:
+- the station is not in and not entering power save
+- it is no duplicate
+- with a key, the frame is protected, CCMP and decrypted by the hardware,
+  and its PN is newer than the last one
+- in a block ack session, it is the next frame in order and nothing is
+  buffered: the window advances by one.
+Anything else (holes, retries, power save, GCMP, fragments) takes the
+slow path with nothing changed.
+
+Upload forwarded from a b43 AP (BCM5357, ch6 HT20): mac80211 RX cost 0.32
+-> 0.25 % CPU per Mbit/s, the RX handler chain 3.8% -> 1.6% of samples.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -347,7 +347,8 @@
+ 	u8 key:1,
+ 	   sta_notify:1,
+ 	   internal_forward:1,
+-	   uses_rss:1;
++	   uses_rss:1,
++	   sw_checks:1;
+ 	u8 da_offs, sa_offs;
+ 
+ 	struct rcu_head rcu_head;
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -4031,10 +4031,12 @@
+ 
+ 	fastrx.uses_rss = ieee80211_hw_check(&local->hw, USES_RSS);
+ 
+-	/* fast-rx doesn't do reordering */
++	/* fast-rx doesn't do reordering: without the driver's reordering
++	 * buffer, only the frames that arrive in order with nothing
++	 * buffered take it (ieee80211_fast_rx_sw_checks()) */
+ 	if (ieee80211_hw_check(&local->hw, AMPDU_AGGREGATION) &&
+ 	    !ieee80211_hw_check(&local->hw, SUPPORTS_REORDERING_BUFFER))
+-		goto clear;
++		fastrx.sw_checks = true;
+ 
+ 	switch (sdata->vif.type) {
+ 	case NL80211_IFTYPE_STATION:
+@@ -4072,8 +4074,10 @@
+ 		/* parallel-rx requires this, at least with calls to
+ 		 * ieee80211_sta_ps_transition()
+ 		 */
++		/* without AP_LINK_PS, frames of a station in or entering
++		 * power save take the slow path (sw checks) */
+ 		if (!ieee80211_hw_check(&local->hw, AP_LINK_PS))
+-			goto clear;
++			fastrx.sw_checks = true;
+ 		fastrx.da_offs = offsetof(struct ieee80211_hdr, addr3);
+ 		fastrx.sa_offs = offsetof(struct ieee80211_hdr, addr2);
+ 		fastrx.expected_ds_bits = cpu_to_le16(IEEE80211_FCTL_TODS);
+@@ -4099,6 +4103,10 @@
+ 	if (!test_sta_flag(sta, WLAN_STA_AUTHORIZED))
+ 		goto clear;
+ 
++	/* the sw checks keep per-station state: one RX queue only */
++	if (fastrx.sw_checks && fastrx.uses_rss)
++		goto clear;
++
+ 	rcu_read_lock();
+ 	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
+ 	if (!key)
+@@ -4110,8 +4118,12 @@
+ 			goto clear_rcu;
+ 		case WLAN_CIPHER_SUITE_CCMP:
+ 		case WLAN_CIPHER_SUITE_CCMP_256:
++			break;
+ 		case WLAN_CIPHER_SUITE_GCMP:
+ 		case WLAN_CIPHER_SUITE_GCMP_256:
++			/* the sw checks know the CCMP PN only */
++			if (fastrx.sw_checks)
++				goto clear_rcu;
+ 			break;
+ 		default:
+ 			/* we also don't want to deal with WEP or cipher scheme
+@@ -4183,6 +4195,95 @@
+ 	mutex_unlock(&local->sta_mtx);
+ }
+ 
++/*
++ * Fast-rx without the driver's help (fast_rx->sw_checks): what the slow path
++ * would do to a frame here, for a QoS data frame that needs nothing else.
++ * Returns false (the slow path takes the frame, nothing changed) for a station
++ * in or entering power save, a duplicate, a replay, an unprotected frame with
++ * a key, or a frame of a block ack session that is not the next one in order
++ * with nothing buffered. Otherwise it advances the reordering window, the PN
++ * and the duplicate check as the slow path would and returns true.
++ */
++static bool ieee80211_fast_rx_sw_checks(struct ieee80211_rx_data *rx,
++					struct ieee80211_hdr *hdr, int hdrlen)
++{
++	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(rx->skb);
++	struct sta_info *sta = rx->sta;
++	struct tid_ampdu_rx *tid_agg_rx;
++	struct ieee80211_key *key;
++	u8 tid, ack_policy, pn[IEEE80211_CCMP_PN_LEN];
++	const u8 *ccmp;
++	u16 sn;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control) ||
++	    ieee80211_has_pm(hdr->frame_control) ||
++	    test_sta_flag(sta, WLAN_STA_PS_STA) ||
++	    test_sta_flag(sta, WLAN_STA_PS_DRIVER) ||
++	    (status->flag & (RX_FLAG_AMSDU_MORE | RX_FLAG_ALLOW_SAME_PN)))
++		return false;
++
++	/* ieee80211_rx_h_check_dup() */
++	if (ieee80211_has_retry(hdr->frame_control) &&
++	    sta->last_seq_ctrl[rx->seqno_idx] == hdr->seq_ctrl)
++		return false;
++
++	/* ieee80211_rx_h_decrypt() / ieee80211_crypto_ccmp_decrypt() */
++	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
++	if (!key)
++		key = rcu_dereference(rx->sdata->default_unicast_key);
++	if (key) {
++		if (!ieee80211_has_protected(hdr->frame_control) ||
++		    (key->conf.cipher != WLAN_CIPHER_SUITE_CCMP &&
++		     key->conf.cipher != WLAN_CIPHER_SUITE_CCMP_256) ||
++		    !(status->flag & RX_FLAG_DECRYPTED) ||
++		    !pskb_may_pull(rx->skb, hdrlen + IEEE80211_CCMP_HDR_LEN))
++			return false;
++		ccmp = rx->skb->data + hdrlen;
++		pn[0] = ccmp[7];
++		pn[1] = ccmp[6];
++		pn[2] = ccmp[5];
++		pn[3] = ccmp[4];
++		pn[4] = ccmp[1];
++		pn[5] = ccmp[0];
++		if (memcmp(pn, key->u.ccmp.rx_pn[rx->security_idx],
++			   IEEE80211_CCMP_PN_LEN) <= 0)
++			return false;
++	}
++
++	/* ieee80211_rx_reorder_ampdu() */
++	tid = ieee80211_get_tid(hdr);
++	ack_policy = *ieee80211_get_qos_ctl(hdr) &
++		     IEEE80211_QOS_CTL_ACK_POLICY_MASK;
++	sn = IEEE80211_SEQ_TO_SN(le16_to_cpu(hdr->seq_ctrl));
++	tid_agg_rx = rcu_dereference(sta->ampdu_mlme.tid_rx[tid]);
++	if (!tid_agg_rx) {
++		/* the slow path may answer with a DELBA */
++		if (ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_BLOCKACK)
++			return false;
++	} else if (ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_BLOCKACK ||
++		   ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_NORMAL) {
++		spin_lock(&tid_agg_rx->reorder_lock);
++		if (tid_agg_rx->auto_seq || !tid_agg_rx->started ||
++		    tid_agg_rx->stored_mpdu_num ||
++		    sn != tid_agg_rx->head_seq_num) {
++			spin_unlock(&tid_agg_rx->reorder_lock);
++			return false;
++		}
++		tid_agg_rx->head_seq_num = ieee80211_sn_inc(sn);
++		if (tid_agg_rx->timeout)
++			tid_agg_rx->last_rx = jiffies;
++		spin_unlock(&tid_agg_rx->reorder_lock);
++	}
++
++	/* committed: the state the slow path would leave */
++	if (key)
++		memcpy(key->u.ccmp.rx_pn[rx->security_idx], pn,
++		       IEEE80211_CCMP_PN_LEN);
++	rx->key = key;
++	sta->last_seq_ctrl[rx->seqno_idx] = hdr->seq_ctrl;
++	return true;
++}
++
+ static bool ieee80211_invoke_fast_rx(struct ieee80211_rx_data *rx,
+ 				     struct ieee80211_fast_rx *fast_rx)
+ {
+@@ -4210,7 +4311,7 @@
+ 	 * to a common data structure; drivers can implement that per queue
+ 	 * but we don't have that information in mac80211
+ 	 */
+-	if (!(status->flag & RX_FLAG_DUP_VALIDATED))
++	if (!(status->flag & RX_FLAG_DUP_VALIDATED) && !fast_rx->sw_checks)
+ 		return false;
+ 
+ #define FAST_RX_CRYPT_FLAGS	(RX_FLAG_PN_VALIDATED | RX_FLAG_DECRYPTED)
+@@ -4220,7 +4321,8 @@
+ 	 *  - DECRYPTED: necessary for PN_VALIDATED
+ 	 */
+ 	if (fast_rx->key &&
+-	    (status->flag & FAST_RX_CRYPT_FLAGS) != FAST_RX_CRYPT_FLAGS)
++	    (status->flag & FAST_RX_CRYPT_FLAGS) != FAST_RX_CRYPT_FLAGS &&
++	    !(fast_rx->sw_checks && (status->flag & RX_FLAG_DECRYPTED)))
+ 		return false;
+ 
+ 	if (unlikely(!ieee80211_is_data_present(hdr->frame_control)))
+@@ -4273,6 +4375,9 @@
+ 			return false;
+ 	}
+ 
++	if (fast_rx->sw_checks && !ieee80211_fast_rx_sw_checks(rx, hdr, hdrlen))
++		return false;
++
+ 	/* after this point, don't punt to the slowpath! */
+ 
+ 	if (rx->key && !(status->flag & RX_FLAG_MIC_STRIPPED) &&
