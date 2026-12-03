@@ -1,0 +1,770 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Thu, 3 Dec 2026 18:17:07 +0200
+Subject: [PATCH 833/833] b43: TX status in NAPI, not the IRQ thread
+
+A TX_OK interrupt alone no longer wakes the threaded IRQ handler: the hard IRQ masks TX_OK and schedules NAPI, whose poll reads the TX statuses and frees the frames next to RX. Code holding wl->mutex (b43_lock) defers this; the statuses are then read in b43_unlock. Saves a thread wake-up and the mutex per TX burst. UDP down at 20 / 40 Mbit/s offered, interleaved with wl: 70% / 94% CPU busy vs wl's 67% / 94% (before: 77% at 20). A 7-minute mixed TCP/UDP soak showed no warnings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/broadcom/b43/ampdu.c     |  12 +-
+ drivers/net/wireless/broadcom/b43/b43.h       |  14 ++
+ drivers/net/wireless/broadcom/b43/debugfs.c   |   8 +-
+ drivers/net/wireless/broadcom/b43/leds.c      |   4 +-
+ drivers/net/wireless/broadcom/b43/main.c      | 201 +++++++++++++-----
+ .../net/wireless/broadcom/b43/phy_common.c    |   4 +-
+ drivers/net/wireless/broadcom/b43/rfkill.c    |   6 +-
+ 7 files changed, 182 insertions(+), 67 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/b43/ampdu.c b/drivers/net/wireless/broadcom/b43/ampdu.c
+index 1a2842f..6c4788c 100644
+--- a/drivers/net/wireless/broadcom/b43/ampdu.c
++++ b/drivers/net/wireless/broadcom/b43/ampdu.c
+@@ -420,7 +420,7 @@ int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	switch (params->action) {
+ 	case IEEE80211_AMPDU_RX_START:
+ 	case IEEE80211_AMPDU_TX_START:
+-		mutex_lock(&wl->mutex);
++		b43_lock(wl);
+ 		dev = wl->current_dev;
+ 		if (dev && b43_status(dev) >= B43_STAT_STARTED &&
+ 		    dev->phy.nphy_ht &&
+@@ -437,7 +437,7 @@ int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			t->buf_size = 0;
+ 			memset(t->retries, 0, sizeof(t->retries));
+ 		}
+-		mutex_unlock(&wl->mutex);
++		b43_unlock(wl);
+ 		if (!err && params->action == IEEE80211_AMPDU_TX_START)
+ 			ieee80211_start_tx_ba_cb_irqsafe(vif, params->sta->addr,
+ 							 params->tid);
+@@ -445,18 +445,18 @@ int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	case IEEE80211_AMPDU_TX_OPERATIONAL:
+ 		if (!t)
+ 			return -EOPNOTSUPP;
+-		mutex_lock(&wl->mutex);
++		b43_lock(wl);
+ 		t->buf_size = min_t(u16, params->buf_size, B43_AMPDU_TX_WINDOW);
+-		mutex_unlock(&wl->mutex);
++		b43_unlock(wl);
+ 		return 0;
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+ 		/* Queued members go out as ordinary frames */
+ 		if (t) {
+-			mutex_lock(&wl->mutex);
++			b43_lock(wl);
+ 			t->buf_size = 0;
+-			mutex_unlock(&wl->mutex);
++			b43_unlock(wl);
+ 		}
+ 		if (params->action == IEEE80211_AMPDU_TX_STOP_CONT)
+ 			ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr,
+diff --git a/drivers/net/wireless/broadcom/b43/b43.h b/drivers/net/wireless/broadcom/b43/b43.h
+index a96c7a1..313c550 100644
+--- a/drivers/net/wireless/broadcom/b43/b43.h
++++ b/drivers/net/wireless/broadcom/b43/b43.h
+@@ -838,6 +838,9 @@ struct b43_wldev {
+ 	/* An acked A-MPDU's TX status, until its block ack bitmap comes */
+ 	u32 ampdu_txstat[2];
+ 	bool ampdu_txstat_pending;
++	/* The TX status interrupt is masked and the NAPI poll takes the
++	 * statuses (b43_napi_txstatus()); under wl->hardirq_lock */
++	bool txok_napi;
+ 	/* a completion event structure needed if this call is asynchronous */
+ 	struct completion fw_load_complete;
+ 
+@@ -938,6 +941,13 @@ struct b43_wl {
+ 	 * a batch after the ring walk: the CPU's 32 KB I-cache keeps one
+ 	 * stage's code (DMA ring, mac80211, network stack) warm per batch */
+ 	struct sk_buff_head rx_batch;
++	/* TX statuses in the NAPI poll, without wl->mutex: while a
++	 * b43_lock() holder has the mutex (tx_block), the poll leaves them
++	 * to b43_unlock() (tx_deferred). Everything else that touches the
++	 * TX path runs under b43_lock(). */
++	spinlock_t tx_lock;
++	unsigned int tx_block;
++	bool tx_deferred;
+ 
+ 	/* Set this if we call ieee80211_register_hw() and check if we call
+ 	 * ieee80211_unregister_hw(). */
+@@ -1147,4 +1157,8 @@ static inline bool __b43_warn_on_dummy(bool x) { return x; }
+ #define Q52_FMT		"%u.%u"
+ #define Q52_ARG(q52)	Q52_TO_INT(q52), ((((q52) & 0x3) * 100) / 4)
+ 
++/* wl->mutex, with the NAPI poll's TX status handling kept out */
++void b43_lock(struct b43_wl *wl);
++void b43_unlock(struct b43_wl *wl);
++
+ #endif /* B43_H_ */
+diff --git a/drivers/net/wireless/broadcom/b43/debugfs.c b/drivers/net/wireless/broadcom/b43/debugfs.c
+index 7704638..dadff0e 100644
+--- a/drivers/net/wireless/broadcom/b43/debugfs.c
++++ b/drivers/net/wireless/broadcom/b43/debugfs.c
+@@ -518,7 +518,7 @@ static ssize_t b43_debugfs_read(struct file *file, char __user *userbuf,
+ 	if (!dev)
+ 		return -ENODEV;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = -ENODEV;
+ 		goto out_unlock;
+@@ -558,7 +558,7 @@ static ssize_t b43_debugfs_read(struct file *file, char __user *userbuf,
+ 		dfile->data_len = 0;
+ 	}
+ out_unlock:
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return err ? err : ret;
+ }
+@@ -580,7 +580,7 @@ static ssize_t b43_debugfs_write(struct file *file,
+ 	if (!dev)
+ 		return -ENODEV;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = -ENODEV;
+ 		goto out_unlock;
+@@ -609,7 +609,7 @@ static ssize_t b43_debugfs_write(struct file *file,
+ out_freepage:
+ 	free_page((unsigned long)buf);
+ out_unlock:
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return err ? err : count;
+ }
+diff --git a/drivers/net/wireless/broadcom/b43/leds.c b/drivers/net/wireless/broadcom/b43/leds.c
+index 87131f6..2794d5e 100644
+--- a/drivers/net/wireless/broadcom/b43/leds.c
++++ b/drivers/net/wireless/broadcom/b43/leds.c
+@@ -91,7 +91,7 @@ static void b43_leds_work(struct work_struct *work)
+ 	struct b43_wl *wl = container_of(leds, struct b43_wl, leds);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED))
+ 		goto out_unlock;
+@@ -102,7 +102,7 @@ static void b43_leds_work(struct work_struct *work)
+ 	b43_led_update(dev, &wl->leds.led_assoc);
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Callback from the LED subsystem. */
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index 7eb1430..2b9ca63 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -1867,6 +1867,13 @@ static void handle_irq_beacon(struct b43_wldev *dev)
+ 	}
+ }
+ 
++/* The interrupt mask to restore: without TX_OK while the NAPI poll owns the
++ * TX statuses. Under wl->hardirq_lock. */
++static u32 b43_irq_mask_now(struct b43_wldev *dev)
++{
++	return dev->txok_napi ? dev->irq_mask & ~B43_IRQ_TX_OK : dev->irq_mask;
++}
++
+ static void b43_do_beacon_update_trigger_work(struct b43_wldev *dev)
+ {
+ 	u32 old_irq_mask = dev->irq_mask;
+@@ -1877,7 +1884,7 @@ static void b43_do_beacon_update_trigger_work(struct b43_wldev *dev)
+ 		/* The handler updated the IRQ mask. */
+ 		B43_WARN_ON(!dev->irq_mask);
+ 		if (b43_read32(dev, B43_MMIO_GEN_IRQ_MASK)) {
+-			b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++			b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
+ 		} else {
+ 			/* Device interrupts are currently disabled. That means
+ 			 * we just ran the hardirq handler and scheduled the
+@@ -1894,7 +1901,7 @@ static void b43_beacon_update_trigger_work(struct work_struct *work)
+ 					 beacon_update_trigger);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (likely(dev && (b43_status(dev) >= B43_STAT_INITIALIZED))) {
+ 		if (b43_bus_host_is_sdio(dev->dev)) {
+@@ -1908,7 +1915,7 @@ static void b43_beacon_update_trigger_work(struct work_struct *work)
+ 			spin_unlock_irq(&wl->hardirq_lock);
+ 		}
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Asynchronously update the packet templates in template RAM. */
+@@ -2149,7 +2156,13 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
+ 	}
+ 
+ 	/* Re-enable interrupts on the device by restoring the current interrupt mask. */
+-	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	if (b43_bus_host_is_sdio(dev->dev)) {
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	} else {
++		spin_lock_irq(&dev->wl->hardirq_lock);
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
++		spin_unlock_irq(&dev->wl->hardirq_lock);
++	}
+ 
+ #if B43_DEBUG
+ 	if (b43_debug(dev, B43_DBG_VERBOSESTATS)) {
+@@ -2167,10 +2180,10 @@ static irqreturn_t b43_interrupt_thread_handler(int irq, void *dev_id)
+ {
+ 	struct b43_wldev *dev = dev_id;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	b43_do_interrupt_thread(dev);
+ 	mmiowb();
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -2231,6 +2244,19 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
+ 			return IRQ_HANDLED;
+ 	}
+ 
++	/* TX statuses alone go to the NAPI poll too: a thread wakeup (two
++	 * context switches) per status interrupt cost ~6% of the CPU at
++	 * 20 Mbit/s. TX_OK stays masked until the poll has read the FIFO. */
++	if (dev->wl->rx_napi && (reason & B43_IRQ_TX_OK) &&
++	    !(reason & ~(B43_IRQ_TX_OK | B43_IRQ_DMA)) && !dev->dma_reason[0] &&
++	    !dev->dma_reason[1] && !dev->dma_reason[2] &&
++	    !dev->dma_reason[3] && !dev->dma_reason[4]) {
++		dev->txok_napi = true;
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
++		napi_schedule(&dev->wl->napi);
++		return IRQ_HANDLED;
++	}
++
+ 	/* Disable IRQs on the device. The IRQ thread handler will re-enable them. */
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, 0);
+ 	/* Save the reason bitmasks for the IRQ thread handler. */
+@@ -2239,7 +2265,77 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
+-/* NAPI poll: RX in softirq. */
++/* Read the TX status FIFO and feed the rings. Under b43_lock() or, from the
++ * NAPI poll, wl->tx_lock with no b43_lock() holder. */
++static void b43_tx_statuses(struct b43_wldev *dev)
++{
++	handle_irq_transmit_status(dev);
++	if (dev->wl->tx_drain && !b43_using_pio_transfers(dev)) {
++		dev->wl->tx_drain = false;
++		b43_tx_busy_update(dev->wl, dev);
++		b43_tx_drain(dev->wl, dev);
++	}
++}
++
++/* The TX statuses are read: let their interrupt through again (a status
++ * that came after the FIFO read latched the reason and raises it) */
++static void b43_txok_unmask(struct b43_wldev *dev)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->wl->hardirq_lock, flags);
++	dev->txok_napi = false;
++	/* A zero mask: the interrupt thread runs (it restores the mask)
++	 * or the core stopped */
++	if (b43_status(dev) >= B43_STAT_STARTED &&
++	    b43_read32(dev, B43_MMIO_GEN_IRQ_MASK))
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	mmiowb();
++	spin_unlock_irqrestore(&dev->wl->hardirq_lock, flags);
++}
++
++static void b43_napi_txstatus(struct b43_wl *wl, struct b43_wldev *dev)
++{
++	spin_lock(&wl->tx_lock);
++	if (wl->tx_block) {
++		/* A b43_lock() holder: b43_unlock() takes them */
++		wl->tx_deferred = true;
++		spin_unlock(&wl->tx_lock);
++		return;
++	}
++	b43_tx_statuses(dev);
++	spin_unlock(&wl->tx_lock);
++	b43_txok_unmask(dev);
++}
++
++void b43_lock(struct b43_wl *wl)
++{
++	mutex_lock(&wl->mutex);
++	/* waits for a poll that is handling TX statuses */
++	spin_lock_bh(&wl->tx_lock);
++	wl->tx_block++;
++	spin_unlock_bh(&wl->tx_lock);
++}
++
++void b43_unlock(struct b43_wl *wl)
++{
++	struct b43_wldev *dev = wl->current_dev;
++	bool run;
++
++	spin_lock_bh(&wl->tx_lock);
++	run = !--wl->tx_block && wl->tx_deferred;
++	if (run) {
++		wl->tx_deferred = false;
++		if (dev && b43_status(dev) >= B43_STAT_STARTED)
++			b43_tx_statuses(dev);
++	}
++	spin_unlock_bh(&wl->tx_lock);
++	if (run && dev)
++		b43_txok_unmask(dev);
++	mutex_unlock(&wl->mutex);
++}
++
++/* NAPI poll: RX and TX statuses in softirq. */
+ static int b43_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct b43_wl *wl = container_of(napi, struct b43_wl, napi);
+@@ -2258,6 +2354,8 @@ static int b43_napi_poll(struct napi_struct *napi, int budget)
+ 			b43warn(wl, "RX descriptor underrun\n");
+ 		b43_dma_handle_rx_overflow(dev->dma.rx_ring);
+ 	}
++	if (READ_ONCE(dev->txok_napi))
++		b43_napi_txstatus(wl, dev);
+ 	done = b43_dma_rx_budget(dev->dma.rx_ring, budget);
+ 	while ((skb = __skb_dequeue(&wl->rx_batch)))
+ 		ieee80211_rx(wl->hw, skb);
+@@ -2296,13 +2394,13 @@ static void b43_sdio_interrupt_handler(struct b43_wldev *dev)
+ 	struct b43_wl *wl = dev->wl;
+ 	irqreturn_t ret;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	ret = b43_do_interrupt(dev);
+ 	if (ret == IRQ_WAKE_THREAD)
+ 		b43_do_interrupt_thread(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ void b43_do_release_fw(struct b43_firmware_file *fw)
+@@ -3706,7 +3804,7 @@ static void b43_periodic_work_handler(struct work_struct *work)
+ 	struct b43_wl *wl = dev->wl;
+ 	unsigned long delay;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	if (unlikely(b43_status(dev) != B43_STAT_STARTED))
+ 		goto out;
+@@ -3723,7 +3821,7 @@ out_requeue:
+ 		delay = round_jiffies_relative(HZ * 15);
+ 	ieee80211_queue_delayed_work(wl->hw, &dev->periodic_work, delay);
+ out:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_periodic_tasks_setup(struct b43_wldev *dev)
+@@ -3812,13 +3910,13 @@ static int b43_rng_read(struct hwrng *rng, u32 *data)
+ 	struct b43_wldev *dev;
+ 	int count = -ENODEV;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (likely(dev && b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		*data = b43_read16(dev, B43_MMIO_RNG);
+ 		count = sizeof(u16);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return count;
+ }
+@@ -3918,11 +4016,11 @@ static void b43_tx_work(struct work_struct *work)
+ 	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
+ 		WRITE_ONCE(wl->tx_busy, false);
+-		mutex_unlock(&wl->mutex);
++		b43_unlock(wl);
+ 		return;
+ 	}
+ 	b43_tx_drain(wl, dev);
+@@ -3930,7 +4028,7 @@ static void b43_tx_work(struct work_struct *work)
+ #if B43_DEBUG
+ 	dev->tx_count++;
+ #endif
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_op_tx(struct ieee80211_hw *hw,
+@@ -4123,7 +4221,7 @@ static int b43_op_conf_tx(struct ieee80211_hw *hw,
+ 	BUILD_BUG_ON(ARRAY_SIZE(b43_qos_shm_offsets) !=
+ 		     ARRAY_SIZE(wl->qos_params));
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (unlikely(!dev || (b43_status(dev) < B43_STAT_INITIALIZED)))
+ 		goto out_unlock;
+@@ -4136,7 +4234,7 @@ static int b43_op_conf_tx(struct ieee80211_hw *hw,
+ 	err = 0;
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -4146,9 +4244,9 @@ static int b43_op_get_stats(struct ieee80211_hw *hw,
+ {
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	memcpy(stats, &wl->ieee_stats, sizeof(*stats));
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return 0;
+ }
+@@ -4159,7 +4257,7 @@ static u64 b43_op_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+ 	struct b43_wldev *dev;
+ 	u64 tsf;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED))
+@@ -4167,7 +4265,7 @@ static u64 b43_op_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+ 	else
+ 		tsf = 0;
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return tsf;
+ }
+@@ -4178,13 +4276,13 @@ static void b43_op_set_tsf(struct ieee80211_hw *hw,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED))
+ 		b43_tsf_write(dev, tsf);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static const char *band_to_string(enum nl80211_band band)
+@@ -4360,7 +4458,7 @@ static int b43_op_config(struct ieee80211_hw *hw, u32 changed)
+ 	struct ieee80211_conf *conf = &hw->conf;
+ 	int err = 0;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	b43_mac_suspend(dev);
+ 
+ 	if (changed & IEEE80211_CONF_CHANGE_LISTEN_INTERVAL)
+@@ -4424,7 +4522,7 @@ static int b43_op_config(struct ieee80211_hw *hw, u32 changed)
+ 
+ out_mac_enable:
+ 	b43_mac_enable(dev);
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -4482,7 +4580,7 @@ static void b43_op_bss_info_changed(struct ieee80211_hw *hw,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	dev = wl->current_dev;
+ 	if (!dev || b43_status(dev) < B43_STAT_STARTED)
+@@ -4530,7 +4628,7 @@ static void b43_op_bss_info_changed(struct ieee80211_hw *hw,
+ 
+ 	b43_mac_enable(dev);
+ out_unlock_mutex:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4561,7 +4659,7 @@ static int b43_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	dev = wl->current_dev;
+ 	err = -ENODEV;
+@@ -4653,7 +4751,7 @@ out_unlock:
+ 		       sta ? sta->addr : bcast_addr);
+ 		b43_dump_keymemory(dev);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -4665,7 +4763,7 @@ static void b43_op_configure_filter(struct ieee80211_hw *hw,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev) {
+ 		*fflags = 0;
+@@ -4692,7 +4790,7 @@ static void b43_op_configure_filter(struct ieee80211_hw *hw,
+ 		b43_adjust_opmode(dev);
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Locking: wl->mutex
+@@ -4713,11 +4811,11 @@ redo:
+ 		return dev;
+ 
+ 	/* Cancel work. Unlock to avoid deadlocks. */
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 	cancel_delayed_work_sync(&dev->periodic_work);
+ 	cancel_work_sync(&wl->tx_work);
+ 	b43_leds_stop(dev);
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev || b43_status(dev) < B43_STAT_STARTED) {
+ 		/* Whoops, aliens ate up the device while we were unlocked. */
+@@ -4738,7 +4836,7 @@ redo:
+ 	}
+ 	/* Synchronize and free the interrupt handlers. Unlock to avoid deadlocks. */
+ 	orig_dev = dev;
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 	if (b43_bus_host_is_sdio(dev->dev))
+ 		b43_sdio_free_irq(dev);
+ 	else
+@@ -4748,7 +4846,7 @@ redo:
+ 		napi_disable(&wl->napi);
+ 		wl->rx_napi = false;
+ 	}
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev)
+ 		return dev;
+@@ -4794,6 +4892,8 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
+ 	} else {
+ 		dev->wl->rx_napi = !b43_using_pio_transfers(dev);
+ 		dev->rx_uflow = false;
++		dev->txok_napi = false;
++		dev->wl->tx_deferred = false;
+ 		if (dev->wl->rx_napi)
+ 			napi_enable(&dev->wl->napi);
+ 		err = request_threaded_irq(dev->dev->irq, b43_interrupt_handler,
+@@ -5367,7 +5467,7 @@ static int b43_op_add_interface(struct ieee80211_hw *hw,
+ 	    vif->type != NL80211_IFTYPE_ADHOC)
+ 		return -EOPNOTSUPP;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (wl->operating)
+ 		goto out_mutex_unlock;
+ 
+@@ -5386,7 +5486,7 @@ static int b43_op_add_interface(struct ieee80211_hw *hw,
+ 
+ 	err = 0;
+  out_mutex_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	if (err == 0)
+ 		b43_op_bss_info_changed(hw, vif, &vif->bss_conf, ~0);
+@@ -5402,7 +5502,7 @@ static void b43_op_remove_interface(struct ieee80211_hw *hw,
+ 
+ 	b43dbg(wl, "Removing Interface type %d\n", vif->type);
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	B43_WARN_ON(!wl->operating);
+ 	B43_WARN_ON(wl->vif != vif);
+@@ -5414,7 +5514,7 @@ static void b43_op_remove_interface(struct ieee80211_hw *hw,
+ 	eth_zero_addr(wl->mac_addr);
+ 	b43_upload_card_macaddress(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_start(struct ieee80211_hw *hw)
+@@ -5437,7 +5537,7 @@ static int b43_op_start(struct ieee80211_hw *hw)
+ 	wl->beacon_templates_virgin = true;
+ 	wl->radio_enabled = true;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = b43_wireless_core_init(dev);
+@@ -5459,7 +5559,7 @@ static int b43_op_start(struct ieee80211_hw *hw)
+ 	wiphy_rfkill_start_polling(hw->wiphy);
+ 
+  out_mutex_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	/*
+ 	 * Configuration may have been overwritten during initialization.
+@@ -5483,7 +5583,7 @@ static void b43_op_stop(struct ieee80211_hw *hw)
+ 	if (!dev)
+ 		goto out;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (b43_status(dev) >= B43_STAT_STARTED) {
+ 		dev = b43_wireless_core_stop(dev);
+ 		if (!dev)
+@@ -5493,7 +5593,7 @@ static void b43_op_stop(struct ieee80211_hw *hw)
+ 	wl->radio_enabled = false;
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ out:
+ 	cancel_work_sync(&(wl->txpower_adjust_work));
+ }
+@@ -5525,13 +5625,13 @@ static void b43_op_sw_scan_start_notifier(struct ieee80211_hw *hw,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		/* Disable CFP update during scan on other channels. */
+ 		b43_hf_write(dev, b43_hf_read(dev) | B43_HF_SKCFPUP);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_op_sw_scan_complete_notifier(struct ieee80211_hw *hw,
+@@ -5540,13 +5640,13 @@ static void b43_op_sw_scan_complete_notifier(struct ieee80211_hw *hw,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		/* Re-enable CFP update. */
+ 		b43_hf_write(dev, b43_hf_read(dev) & ~B43_HF_SKCFPUP);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_get_survey(struct ieee80211_hw *hw, int idx,
+@@ -5644,7 +5744,7 @@ static void b43_chip_reset(struct work_struct *work)
+ 	int err = 0;
+ 	int prev_status;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	prev_status = b43_status(dev);
+ 	/* Bring the device down... */
+@@ -5674,7 +5774,7 @@ static void b43_chip_reset(struct work_struct *work)
+ out:
+ 	if (err)
+ 		wl->current_dev = NULL; /* Failed to init the dev. */
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	if (err) {
+ 		b43err(wl, "Controller restart FAILED\n");
+@@ -6096,6 +6196,7 @@ static struct b43_wl *b43_wireless_init(struct b43_bus_dev *dev)
+ 	wl->hw = hw;
+ 	mutex_init(&wl->mutex);
+ 	spin_lock_init(&wl->hardirq_lock);
++	spin_lock_init(&wl->tx_lock);
+ 	spin_lock_init(&wl->beacon_lock);
+ 	INIT_WORK(&wl->beacon_update_trigger, b43_beacon_update_trigger_work);
+ 	INIT_WORK(&wl->txpower_adjust_work, b43_phy_txpower_adjust_work);
+diff --git a/drivers/net/wireless/broadcom/b43/phy_common.c b/drivers/net/wireless/broadcom/b43/phy_common.c
+index ec454e9..b56bb58 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_common.c
++++ b/drivers/net/wireless/broadcom/b43/phy_common.c
+@@ -490,13 +490,13 @@ void b43_phy_txpower_adjust_work(struct work_struct *work)
+ 					 txpower_adjust_work);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (likely(dev && (b43_status(dev) >= B43_STAT_STARTED)))
+ 		dev->phy.ops->adjust_txpower(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ void b43_phy_txpower_check(struct b43_wldev *dev, unsigned int flags)
+diff --git a/drivers/net/wireless/broadcom/b43/rfkill.c b/drivers/net/wireless/broadcom/b43/rfkill.c
+index 70c2fce..425d43f 100644
+--- a/drivers/net/wireless/broadcom/b43/rfkill.c
++++ b/drivers/net/wireless/broadcom/b43/rfkill.c
+@@ -40,10 +40,10 @@ void b43_rfkill_poll(struct ieee80211_hw *hw)
+ 	bool enabled;
+ 	bool brought_up = false;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (unlikely(b43_status(dev) < B43_STAT_INITIALIZED)) {
+ 		if (b43_bus_powerup(dev, 0)) {
+-			mutex_unlock(&wl->mutex);
++			b43_unlock(wl);
+ 			return;
+ 		}
+ 		b43_device_enable(dev, 0);
+@@ -66,5 +66,5 @@ void b43_rfkill_poll(struct ieee80211_hw *hw)
+ 		b43_bus_may_powerdown(dev);
+ 	}
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+-- 
+2.53.0
+
