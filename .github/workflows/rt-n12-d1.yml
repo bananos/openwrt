@@ -1,0 +1,72 @@
+# Full source build of the ASUS RT-N12 D1 image (brcm47xx/mips74k, b43 with firmware 675.2101).
+#
+# The b43 firmware is cut from the ASUS RT-N12 D1 firmware download, so the firmware package and
+# the image contain Broadcom code: this workflow must never upload artifacts, caches of bin/ or
+# build_dir/, or release assets. It only reports whether the image builds.
+name: rt-n12-d1
+
+on:
+  push:
+    paths:
+      - 'package/kernel/mac80211/**'
+      - 'package/kernel/broadcom-wl5110/Makefile'
+      - 'package/kernel/broadcom-wl5110/scripts/**'
+      - 'package/network/utils/iwinfo/**'
+      - 'tools/b43-tools/**'
+      - 'target/linux/brcm47xx/**'
+      - '.github/ci/build-rt-n12-d1.sh'
+      - '.github/workflows/rt-n12-d1.yml'
+  pull_request:
+    paths:
+      - 'package/kernel/mac80211/**'
+      - 'package/kernel/broadcom-wl5110/Makefile'
+      - 'package/kernel/broadcom-wl5110/scripts/**'
+      - 'package/network/utils/iwinfo/**'
+      - 'tools/b43-tools/**'
+      - 'target/linux/brcm47xx/**'
+      - '.github/ci/build-rt-n12-d1.sh'
+      - '.github/workflows/rt-n12-d1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    # OpenWrt 19.07 needs python2: build in Ubuntu 20.04
+    container:
+      image: ubuntu:20.04
+      # the runner's preinstalled SDKs, mounted to be deleted: a full build needs more than the
+      # ~14 GB the runner has free
+      options: >-
+        -v /usr/share/dotnet:/runner-free/dotnet
+        -v /usr/local/lib/android:/runner-free/android
+        -v /opt/ghc:/runner-free/ghc
+        -v /opt/hostedtoolcache:/runner-free/toolcache
+    timeout-minutes: 300
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      # the container runs as root; tar's configure refuses that without this
+      FORCE_UNSAFE_CONFIGURE: 1
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          for d in /runner-free/*; do find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; done
+          df -h /
+
+      - name: Install host tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates file flex bison \
+            gawk gettext git libncurses5-dev libssl-dev python2 python3 python3-distutils \
+            python3-pyelftools rsync subversion swig time unzip wget xsltproc zlib1g-dev
+          ln -sf /usr/bin/python2 /usr/bin/python
+
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          .github/ci/build-rt-n12-d1.sh
