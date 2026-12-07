@@ -1,8 +1,10 @@
 # Full source build of the ASUS RT-N12 D1 image (brcm47xx/mips74k, b43 with firmware 675.2101).
 #
 # The b43 firmware is cut from the ASUS RT-N12 D1 firmware download, so the firmware package and
-# the image contain Broadcom code: this workflow must never upload artifacts, caches of bin/ or
-# build_dir/, or release assets. It only reports whether the image builds.
+# the image contain Broadcom code: this workflow must never upload them, as artifacts, caches of
+# bin/ or build_dir/, or release assets. The only thing it publishes is kmod-b43 (b43.ko with our
+# patches and /etc/modules.d/b43: GPL code, no firmware), as one pre-release,
+# kmod-b43-latest, replaced on every push.
 name: rt-n12-d1
 
 on:
@@ -31,6 +33,12 @@ on:
 permissions:
   contents: read
 
+# one build per branch at a time: a newer push cancels the older run, which would otherwise race
+# it on replacing kmod-b43-latest
+concurrency:
+  group: rt-n12-d1-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -45,6 +53,9 @@ jobs:
         -v /opt/ghc:/runner-free/ghc
         -v /opt/hostedtoolcache:/runner-free/toolcache
     timeout-minutes: 300
+    permissions:
+      # create the kmod-b43 release
+      contents: write
     env:
       DEBIAN_FRONTEND: noninteractive
       # the container runs as root; tar's configure refuses that without this
@@ -69,4 +80,45 @@ jobs:
       - name: Build
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          .github/ci/build-rt-n12-d1.sh
+          OUT="$GITHUB_WORKSPACE/out" .github/ci/build-rt-n12-d1.sh
+
+      - name: Check kmod-b43 holds no firmware
+        run: |
+          for p in out/*.ipk; do
+            list=$(tar -xzOf "$p" ./data.tar.gz | tar -tz)
+            echo "$p:"; echo "$list"
+            case "$list" in *lib/firmware*) echo "$p contains firmware: not publishing it"; exit 1;; esac
+          done
+          echo "short_sha=$(echo "$GITHUB_SHA" | cut -c1-10)" >> "$GITHUB_ENV"
+
+      - name: Remove the previous kmod-b43 release
+        if: github.event_name != 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = 'kmod-b43-latest';
+            try {
+              const { data: rel } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag });
+              await github.rest.repos.deleteRelease({ ...context.repo, release_id: rel.id });
+            } catch (e) { if (e.status !== 404) throw e; }
+            try {
+              await github.rest.git.deleteRef({ ...context.repo, ref: `tags/${tag}` });
+            } catch (e) { if (e.status !== 422 && e.status !== 404) throw e; }
+
+      - name: Publish kmod-b43
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kmod-b43-latest
+          target_commitish: ${{ github.sha }}
+          name: kmod-b43 for ASUS RT-N12 D1 (${{ env.short_sha }})
+          prerelease: true
+          files: out/*.ipk
+          body: |
+            b43 for the ASUS RT-N12 D1 (BCM5357/53572), OpenWrt 19.07.10 brcm47xx/mips74k, kernel 4.14,
+            built from ${{ github.sha }} on ${{ github.ref_name }}.
+
+            Contains b43.ko and /etc/modules.d/b43 (`b43 ht=1 ht40=1`) only. It needs the b43
+            firmware 675.2101 in /lib/firmware/b43, which is Broadcom's and not included: cut it
+            from the ASUS RT-N12 D1 firmware's wl.ko with b43-fwcutter, as package
+            b43-firmware-wl5110 does. The module must match the image's kernel build.
