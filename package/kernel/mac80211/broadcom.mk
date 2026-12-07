@@ -80,6 +80,10 @@ endif
 endif
 endif
 endif
+ifneq ($(CONFIG_B43_FW_5_110_27),)
+  # cut from the ASUS RT-N12 D1 firmware by package b43-firmware-wl5110: nothing to download here
+  PKG_B43_FWV4_SOURCE:=
+endif
 ifneq ($(CONFIG_B43_OPENFIRMWARE),)
   PKG_B43_FWV4_NAME:=broadcom-wl
   PKG_B43_FWV4_VERSION:=5.2
@@ -95,7 +99,9 @@ define Download/b43
   URL:=$(PKG_B43_FWV4_SOURCE_URL)
   HASH:=$(PKG_B43_FWV4_HASH)
 endef
+ifneq ($(PKG_B43_FWV4_SOURCE),)
 $(eval $(call Download,b43))
+endif
 
 define KernelPackage/b43
   $(call KernelPackage/mac80211/Default)
@@ -105,11 +111,13 @@ define KernelPackage/b43
   	CONFIG_HW_RANDOM=y
   # Depend on PCI_SUPPORT to make sure we can select kmod-bcma or kmod-ssb
   DEPENDS += \
-	@PCI_SUPPORT +@DRIVER_11W_SUPPORT +kmod-mac80211 \
+	@PCI_SUPPORT +@DRIVER_11N_SUPPORT +@DRIVER_11W_SUPPORT +kmod-mac80211 \
+	$(if $(CONFIG_B43_FW_5_110_27),+b43-firmware-wl5110) \
 	$(if $(CONFIG_PACKAGE_B43_USE_SSB),+kmod-ssb) \
 	$(if $(CONFIG_PACKAGE_B43_USE_BCMA),+kmod-bcma)
   FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/broadcom/b43/b43.ko
   AUTOLOAD:=$(call AutoProbe,b43)
+  MODPARAMS.b43:=ht=1 ht40=1
   MENU:=1
 endef
 
@@ -166,6 +174,18 @@ config PACKAGE_B43_USE_BCMA
 		  This firmware currently gets most of the testing and is needed for some N-PHY devices.
 
 		  If unsure, select the this firmware.
+
+	config B43_FW_5_110_27
+		bool "Firmware 675.2101 from driver 5.110.27 (experimental)"
+		depends on TARGET_brcm47xx
+		help
+		  Firmware embedded in the Broadcom wl 5.110.27 driver of the ASUS
+		  RT-N12 D1, cut from the ASUS firmware download at build time by the
+		  b43-firmware-wl5110 package, which kmod-b43 then depends on.
+
+		  Tested on the RT-N12 D1 (BCM5357, N-PHY rev 17) only.
+
+		  If unsure, select the "stable" firmware.
 
 	config B43_FW_6_30
 		bool "Firmware 784.2 from driver 6.30.163.46 (experimental)"
