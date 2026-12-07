@@ -1,0 +1,38 @@
+From: Andrew Druchenko <bananos@dev.co.ua>
+Subject: bcma: register early SoC cores under the platform bus
+
+bcm47xx scans the bcma bus from arch_init_irq(), long before driver_init()
+creates devices_kset, so device_initialize() leaves the cores without a
+kset; the SoC host has no struct device either, so they have no parent.
+bcma_bus_register() then adds them to the root of sysfs: /sys/bcma0:1
+(802.11), /sys/bcma0:2 (Ethernet). Userspace expects devices under
+/sys/devices: mac80211.sh writes the full /sys/bcma0:1 as the radio path,
+which iwinfo cannot match (no radio info, no country list in LuCI), and
+uevents for these cores find no kset.
+
+Give such cores the platform bus as parent (and its kset) when they are
+registered, so they appear in /sys/devices/platform.
+
+Signed-off-by: Andrew Druchenko <bananos@dev.co.ua>
+---
+--- a/drivers/bcma/main.c
++++ b/drivers/bcma/main.c
+@@ -278,6 +278,18 @@
+ {
+ 	int err;
+ 
++	/*
++	 * A SoC bus registered early (bcm47xx) has no host device, and its
++	 * cores were initialized before devices_kset existed: with no parent
++	 * and no kset they would land in the root of sysfs (/sys/bcma0:1).
++	 * Put them under the platform bus, in /sys/devices/platform.
++	 */
++	if (!core->dev.parent && bus->hosttype == BCMA_HOSTTYPE_SOC) {
++		core->dev.parent = &platform_bus;
++		if (!core->dev.kobj.kset)
++			core->dev.kobj.kset = platform_bus.kobj.kset;
++	}
++
+ 	err = device_add(&core->dev);
+ 	if (err) {
+ 		bcma_err(bus, "Could not register dev for core 0x%03X\n",
