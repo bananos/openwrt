@@ -1,0 +1,127 @@
+fwcutter: add wl 5.110.27 (firmware 675.2101, ASUS RT-N12 D1)
+
+The b43 firmware in wl.ko 5.110.27.20012 of the ASUS RT-N12 D1 firmware
+(3.0.0.4.374.813 download and 3.0.0.4.374_168): both builds have the same
+offsets. The list follows mklist.py, without entries that hold only an
+initvals end record or a 1-byte ucode placeholder.
+
+diff --git a/fwcutter/fwcutter_list.h b/fwcutter/fwcutter_list.h
+index 1f467a8..3255a47 100644
+--- a/fwcutter/fwcutter_list.h
++++ b/fwcutter/fwcutter_list.h
+@@ -1188,6 +1188,93 @@ static struct extract _97c20a19cc67f72db1904ec81c0722cc[] =
+  * Links change, so let's not put them into the README.
+  * I still put them here so we know where the file was obtained.
+  */
++/* wl.ko 5.110.27.20012, ASUS RT-N12 D1 firmware (both builds below share the offsets) */
++static const struct extract _548a2bb849aa9ec063240c736743f737[] =
++{
++	{ .name = "a0g0bsinitvals5", .offset = 0x215C78, .type = EXT_IV, .length = 0x118 },
++	{ .name = "a0g0bsinitvals9", .offset = 0x218078, .type = EXT_IV, .length = 0x118 },
++	{ .name = "a0g0initvals5", .offset = 0x214858, .type = EXT_IV, .length = 0xA08 },
++	{ .name = "a0g0initvals9", .offset = 0x216AB8, .type = EXT_IV, .length = 0xAD8 },
++	{ .name = "a0g1bsinitvals13", .offset = 0x21BDD8, .type = EXT_IV, .length = 0x118 },
++	{ .name = "a0g1bsinitvals5", .offset = 0x215D98, .type = EXT_IV, .length = 0x118 },
++	{ .name = "a0g1bsinitvals9", .offset = 0x218198, .type = EXT_IV, .length = 0x118 },
++	{ .name = "a0g1initvals13", .offset = 0x21B238, .type = EXT_IV, .length = 0xB98 },
++	{ .name = "a0g1initvals5", .offset = 0x215268, .type = EXT_IV, .length = 0xA08 },
++	{ .name = "a0g1initvals9", .offset = 0x217598, .type = EXT_IV, .length = 0xAD8 },
++	{ .name = "b0g0bsinitvals13", .offset = 0x21B118, .type = EXT_IV, .length = 0x118 },
++	{ .name = "b0g0bsinitvals5", .offset = 0x214738, .type = EXT_IV, .length = 0x118 },
++	{ .name = "b0g0bsinitvals9", .offset = 0x216998, .type = EXT_IV, .length = 0x118 },
++	{ .name = "b0g0initvals13", .offset = 0x21A578, .type = EXT_IV, .length = 0xB98 },
++	{ .name = "b0g0initvals5", .offset = 0x213D28, .type = EXT_IV, .length = 0xA08 },
++	{ .name = "b0g0initvals9", .offset = 0x215EB8, .type = EXT_IV, .length = 0xAD8 },
++	{ .name = "ht0bsinitvals26", .offset = 0x198658, .type = EXT_IV, .length = 0x118 },
++	{ .name = "ht0bsinitvals29", .offset = 0x1996D0, .type = EXT_IV, .length = 0x118 },
++	{ .name = "ht0initvals26", .offset = 0x1977A0, .type = EXT_IV, .length = 0xEB0 },
++	{ .name = "ht0initvals29", .offset = 0x198788, .type = EXT_IV, .length = 0xF40 },
++	{ .name = "lcn0bsinitvals24", .offset = 0x18CD38, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn0bsinitvals25", .offset = 0x1912C0, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn0bsinitvals26", .offset = 0x1956D0, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn0initvals24", .offset = 0x18BCF8, .type = EXT_IV, .length = 0x1038 },
++	{ .name = "lcn0initvals25", .offset = 0x190278, .type = EXT_IV, .length = 0x1040 },
++	{ .name = "lcn0initvals26", .offset = 0x194818, .type = EXT_IV, .length = 0xEB0 },
++	{ .name = "lcn1bsinitvals24", .offset = 0x18DE98, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn1bsinitvals25", .offset = 0x192428, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn1bsinitvals26", .offset = 0x1966A8, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn1initvals24", .offset = 0x18CE58, .type = EXT_IV, .length = 0x1038 },
++	{ .name = "lcn1initvals25", .offset = 0x1913E0, .type = EXT_IV, .length = 0x1040 },
++	{ .name = "lcn1initvals26", .offset = 0x1957F0, .type = EXT_IV, .length = 0xEB0 },
++	{ .name = "lcn2bsinitvals24", .offset = 0x18EFF8, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn2bsinitvals25", .offset = 0x193590, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn2bsinitvals26", .offset = 0x197680, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lcn2initvals24", .offset = 0x18DFB8, .type = EXT_IV, .length = 0x1038 },
++	{ .name = "lcn2initvals25", .offset = 0x192548, .type = EXT_IV, .length = 0x1040 },
++	{ .name = "lcn2initvals26", .offset = 0x1967C8, .type = EXT_IV, .length = 0xEB0 },
++	{ .name = "lp0bsinitvals13", .offset = 0x21A458, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lp0bsinitvals15", .offset = 0x21CD20, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lp0bsinitvals16", .offset = 0x1D9268, .type = EXT_IV, .length = 0x118 },
++	{ .name = "lp0initvals13", .offset = 0x2190B8, .type = EXT_IV, .length = 0x1398 },
++	{ .name = "lp0initvals15", .offset = 0x21BF08, .type = EXT_IV, .length = 0xE10 },
++	{ .name = "lp0initvals16", .offset = 0x1D8368, .type = EXT_IV, .length = 0xEF8 },
++	{ .name = "n0absinitvals11", .offset = 0x218F98, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0bsinitvals11", .offset = 0x218E78, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0bsinitvals16", .offset = 0x1D7228, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0bsinitvals17", .offset = 0x1DA0D0, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0bsinitvals24", .offset = 0x190158, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0bsinitvals25", .offset = 0x1946F8, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n0initvals11", .offset = 0x2182B8, .type = EXT_IV, .length = 0xBB8 },
++	{ .name = "n0initvals16", .offset = 0x1D6328, .type = EXT_IV, .length = 0xEF8 },
++	{ .name = "n0initvals17", .offset = 0x1D9388, .type = EXT_IV, .length = 0xD40 },
++	{ .name = "n0initvals24", .offset = 0x18F118, .type = EXT_IV, .length = 0x1038 },
++	{ .name = "n0initvals25", .offset = 0x1936B0, .type = EXT_IV, .length = 0x1040 },
++	{ .name = "n16bsinitvals30", .offset = 0x19A668, .type = EXT_IV, .length = 0x118 },
++	{ .name = "n16initvals30", .offset = 0x1997F0, .type = EXT_IV, .length = 0xE70 },
++	{ .name = "pcm5", .offset = 0x23DB7C, .type = EXT_PCM, .length = 0x520 },
++	{ .name = "sslpn0bsinitvals16", .offset = 0x1D8248, .type = EXT_IV, .length = 0x118 },
++	{ .name = "sslpn0initvals16", .offset = 0x1D7348, .type = EXT_IV, .length = 0xEF8 },
++	{ .name = "sslpn3bsinitvals21", .offset = 0x1DB058, .type = EXT_IV, .length = 0x118 },
++	{ .name = "sslpn3initvals21", .offset = 0x1DA250, .type = EXT_IV, .length = 0xE00 },
++	{ .name = "ucode11", .offset = 0x2280A8, .type = EXT_UCODE_2, .length = 0x79C0 },
++	{ .name = "ucode13", .offset = 0x22FA6C, .type = EXT_UCODE_2, .length = 0x6E30 },
++	{ .name = "ucode15", .offset = 0x2368A8, .type = EXT_UCODE_3, .length = 0x72C8 },
++	{ .name = "ucode16_lp", .offset = 0x1DB1A8, .type = EXT_UCODE_3, .length = 0x83B8 },
++	{ .name = "ucode16_mimo", .offset = 0x1F2BDC, .type = EXT_UCODE_3, .length = 0x99E8 },
++	{ .name = "ucode16_sslpn", .offset = 0x1E3564, .type = EXT_UCODE_3, .length = 0x86B9 },
++	{ .name = "ucode16_sslpn_nobt", .offset = 0x1EBC24, .type = EXT_UCODE_3, .length = 0x6FB3 },
++	{ .name = "ucode17_mimo", .offset = 0x1FC5C8, .type = EXT_UCODE_3, .length = 0x8DE0 },
++	{ .name = "ucode21_sslpn", .offset = 0x2053CC, .type = EXT_UCODE_3, .length = 0x748A },
++	{ .name = "ucode21_sslpn_nobt", .offset = 0x20C85C, .type = EXT_UCODE_3, .length = 0x748A },
++	{ .name = "ucode24_lcn", .offset = 0x1A27FC, .type = EXT_UCODE_3, .length = 0x710A },
++	{ .name = "ucode24_mimo", .offset = 0x19A7B8, .type = EXT_UCODE_3, .length = 0x8040 },
++	{ .name = "ucode25_lcn", .offset = 0x1B1930, .type = EXT_UCODE_3, .length = 0x71C7 },
++	{ .name = "ucode25_mimo", .offset = 0x1A990C, .type = EXT_UCODE_3, .length = 0x8020 },
++	{ .name = "ucode26_mimo", .offset = 0x1B8AFC, .type = EXT_UCODE_3, .length = 0x9B68 },
++	{ .name = "ucode29_mimo", .offset = 0x1C2670, .type = EXT_UCODE_3, .length = 0xA158 },
++	{ .name = "ucode30_mimo", .offset = 0x1CC7CC, .type = EXT_UCODE_3, .length = 0x9B38 },
++	{ .name = "ucode5", .offset = 0x21CE48, .type = EXT_UCODE_2, .length = 0x5328 },
++	{ .name = "ucode9", .offset = 0x222174, .type = EXT_UCODE_2, .length = 0x5F30 },
++	EXTRACT_LIST_END
++};
++
+ static const struct file files[] = 
+ {
+ 	{
+@@ -1305,4 +1392,21 @@ static const struct file files[] =
+ 		.flags		= FW_FLAG_LE | FW_FLAG_V4,
+ 		.extract	= _97c20a19cc67f72db1904ec81c0722cc,
+ 	},
++	{
++		/* https://dlcdnets.asus.com/pub/ASUS/wireless/RT-N12_D1/FW_RT_N12_D1_3004374813.zip */
++		/* lib/modules/2.6.22.19/kernel/drivers/net/wl.ko of its root filesystem, wl 5.110.27.20012 */
++		.name		= "wl.ko",
++		.ucode_version	= "675.2101",
++		.md5		= "548a2bb849aa9ec063240c736743f737",
++		.flags		= FW_FLAG_LE | FW_FLAG_V4,
++		.extract	= _548a2bb849aa9ec063240c736743f737,
++	},
++	{
++		/* the same driver in ASUS RT-N12 D1 firmware 3.0.0.4.374_168 (factory image of some units) */
++		.name		= "wl.ko",
++		.ucode_version	= "675.2101",
++		.md5		= "7e27d643d6da5b2d45ce2a9da5ca02a9",
++		.flags		= FW_FLAG_LE | FW_FLAG_V4,
++		.extract	= _548a2bb849aa9ec063240c736743f737,
++	},
+ };

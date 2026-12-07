@@ -91,5 +91,7 @@ h=$(sha256sum "$W/core.text" | cut -d' ' -f1)
 [ "$h" = "$CORE_TEXT" ] || die "wlc_core.o .text mismatch ($h): unlink step produced unexpected code"
 
 cp "$W/core.o" "$OUT/wlc_core.o_shipped"
+# the stock module itself, for the b43 firmware it embeds (b43-firmware-wl5110, b43-fwcutter)
+cp "$W/root/$WLKO" "$OUT/wl.ko"
 rm -rf "$W"
 echo "broadcom-wl5110: core extracted and verified"
