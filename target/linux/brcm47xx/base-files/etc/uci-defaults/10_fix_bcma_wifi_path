@@ -1,0 +1,32 @@
+#!/bin/sh
+# bcma cores used to sit in the root of sysfs (/sys/bcma0:1), and mac80211.sh
+# stored that as the radio path. They are now under /sys/devices/platform:
+# rewrite such paths to the relative form mac80211.sh writes today.
+# Wi-Fi detection may already have run on this boot and, not matching the old
+# path, added a second (disabled, default) radio for the same device: drop it.
+
+. /lib/functions.sh
+
+drop_dup() {
+	local sec="$1" path
+	[ "$sec" = "$keep" ] && return
+	config_get path "$sec" path
+	[ "$path" = "$newpath" ] || return
+	for i in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.device='$sec'$/\1/p"); do
+		uci delete wireless.$i
+	done
+	uci delete wireless.$sec
+}
+
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.path='\/sys\/\(bcma[0-9]*:[0-9]*\)'$/\1:\2/p"); do
+	keep=${s%%:*}
+	core=${s#*:}
+	[ -e "/sys/devices/platform/$core" ] || continue
+	newpath="platform/$core"
+	uci set wireless.$keep.path="$newpath"
+	config_load wireless
+	config_foreach drop_dup wifi-device
+done
+uci -q commit wireless
+
+exit 0
