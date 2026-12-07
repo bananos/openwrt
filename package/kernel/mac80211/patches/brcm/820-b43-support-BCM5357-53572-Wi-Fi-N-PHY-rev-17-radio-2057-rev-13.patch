@@ -1,0 +1,5447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Druchenko <bananos@dev.co.ua>
+Date: Mon, 7 Dec 2026 19:00:00 +0200
+Subject: [PATCH] b43: support BCM5357/53572 Wi-Fi (N-PHY rev 17, radio 2057 rev 13)
+
+Make b43 work on the BCM5357/53572 SoC Wi-Fi (e.g. ASUS RT-N12 D1),
+tested with firmware 675.2101 from wl 5.110.27:
+
+- radio 2057 rev 13: init, channel and gain tables, calibration (TX I/Q-LO,
+  RX I/Q, RC, RCAL), power control, RX setup, per-rate TX power offsets
+  from the SPROM incl. 40 MHz, experimental PAPD (papd=1)
+- N-PHY test tone, TX I/Q-LO and RX I/Q compensation fixes
+- 802.11n: A-MPDU TX/RX, short GI, HT40 (module options ht=1 ht40=1),
+  RTS/CTS before A-MPDUs, rate control probes leading an A-MPDU
+- lower CPU cost: TX rings fed from the IRQ thread, RX and TX status in
+  NAPI, mac80211 fast TX/RX paths, 256 RX DMA slots, Bluetooth
+  coexistence off by default
+- stability: fix the lost TX status interrupt race, wl's TX FIFO size
+  layout, a TX hang watchdog, TX power check out of atomic context
+- 802.11w (WPA3): robust management frames encrypted in software
+- mac80211: back off when the driver refuses a TX block ack session;
+  fast RX without the driver's reordering and PN checks
+
+---
+diff -urN a/drivers/net/wireless/broadcom/b43/ampdu.c b/drivers/net/wireless/broadcom/b43/ampdu.c
+--- a/drivers/net/wireless/broadcom/b43/ampdu.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/wireless/broadcom/b43/ampdu.c	2026-12-07 19:34:42.445642136 +0200
+@@ -0,0 +1,480 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Block ack sessions and the TX A-MPDUs b43 builds on 802.11n N-PHY cores.
++ *
++ * The microcode sends an A-MPDU whose members are posted to the DMA ring
++ * together (first, intermediate, last in their TX headers) and reports one
++ * TX status for it, followed by the block ack bitmap when one came. b43
++ * builds the A-MPDUs from its own TX queues: consecutive frames of one
++ * station and TID, inside the session's window. The members not
++ * acknowledged are sent again, a few times, ahead of the queue.
++ *
++ * The design follows b43-next's ampdu.c, without the TX queue scheduling
++ * mac80211 of 4.19 does not have.
++ */
++#include <linux/module.h>
++#include "b43.h"
++#include "ampdu.h"
++#include "dma.h"
++#include "main.h"
++#include "xmit.h"
++
++static int b43_ampdu_probe_alone;
++module_param_named(ampdu_probe_alone, b43_ampdu_probe_alone, int, 0644);
++MODULE_PARM_DESC(ampdu_probe_alone, "Send minstrel probes as lone MPDUs, not leading an A-MPDU (default 0)");
++
++/* Driver retransmissions of a member not acknowledged; after
++ * B43_AMPDU_TX_RR_LIMIT of them its A-MPDU goes at the fallback rate. */
++static int modparam_ampdu_tx = 2;
++module_param_named(ampdu_tx, modparam_ampdu_tx, int, 0444);
++MODULE_PARM_DESC(ampdu_tx, "Send A-MPDUs on 802.11n: 2 for every flow (default), 1 not for flows of short frames (TCP ACKs), 0 never");
++
++/* A data frame this long or longer carries bulk payload */
++#define B43_AMPDU_BULK_LEN		500
++/* Frames counted before the estimate is halved */
++#define B43_AMPDU_CLASSIFY_SPAN		256
++
++#define B43_AMPDU_TX_RETRY_LIMIT	6
++#define B43_AMPDU_TX_RR_LIMIT		2
++
++static u16 b43_ampdu_seq(const struct sk_buff *skb)
++{
++	const struct ieee80211_hdr *hdr = (const void *)skb->data;
++
++	return IEEE80211_SEQ_TO_SN(le16_to_cpu(hdr->seq_ctrl));
++}
++
++/* Whether a frame may be an A-MPDU member */
++static bool b43_ampdu_member(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++
++	return (info->flags & IEEE80211_TX_CTL_AMPDU) &&
++	       !(info->flags & (IEEE80211_TX_CTL_NO_ACK |
++				IEEE80211_TX_CTL_SEND_AFTER_DTIM)) &&
++	       ieee80211_is_data_qos(hdr->frame_control) &&
++	       !ieee80211_has_morefrags(hdr->frame_control) &&
++	       ieee80211_get_tid(hdr) < B43_AMPDU_TIDS;
++}
++
++static bool b43_ampdu_same_flow(struct sk_buff *a, struct sk_buff *b)
++{
++	struct ieee80211_hdr *ha = (struct ieee80211_hdr *)a->data;
++	struct ieee80211_hdr *hb = (struct ieee80211_hdr *)b->data;
++
++	return ether_addr_equal(ha->addr1, hb->addr1) &&
++	       ieee80211_get_tid(ha) == ieee80211_get_tid(hb);
++}
++
++/* The TX state of a frame's station and TID, or NULL. Under rcu_read_lock. */
++static struct b43_ampdu_tx_tid *b43_ampdu_tid(struct b43_wl *wl,
++					      struct sk_buff *skb,
++					      struct ieee80211_sta **sta_out)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_sta *sta;
++
++	sta = ieee80211_find_sta_by_ifaddr(wl->hw, hdr->addr1, hdr->addr2);
++	if (sta_out)
++		*sta_out = sta;
++	if (!sta)
++		return NULL;
++	return &((struct b43_sta *)sta->drv_priv)->tid[ieee80211_get_tid(hdr) %
++						      B43_AMPDU_TIDS];
++}
++
++/*
++ * 40 MHz: at least this many bytes from one member's start to the next. A-MPDUs
++ * of short frames (TCP ACKs) at 40 MHz under a heavy receive load wedge the
++ * microcode otherwise (TX waits forever, beacons stop); padded with null
++ * delimiters they do not, and keep the aggregation (sending them alone
++ * instead costs a third of an upload's rate).
++ */
++#define B43_AMPDU_TX_40_SPACING	336
++
++/* Null delimiters after an MPDU so that the next one starts at least
++ * spacing bytes after this one's start; at most 63. */
++
++static u8 b43_ampdu_ndelim(unsigned int mpdu, unsigned int spacing)
++{
++	unsigned int start = 4 + ALIGN(mpdu, 4);
++
++	return spacing > start ? min(DIV_ROUND_UP(spacing - start, 4), 63U) : 0;
++}
++
++/* Whether the flow is mostly short frames: aggregating TCP ACKs gains
++ * nothing and the station's reorder buffer delays them behind any hole,
++ * which costs more than half of an upload's rate. */
++static bool b43_ampdu_flow_brief(const struct b43_ampdu_tx_tid *t)
++{
++	/* With RX in NAPI and the TX rings fed from the TX status, the
++	 * aggregated ACKs of an upload cost far less CPU and airtime than
++	 * one frame each: 2 (default) aggregates them too */
++	if (modparam_ampdu_tx == 2)
++		return false;
++	return t->brief + t->bulk >= B43_AMPDU_CLASSIFY_SPAN / 4 &&
++	       t->bulk * 8 < t->brief;
++}
++
++/*
++ * Count a frame queued for @sta into its TID's estimate, and end the TX
++ * block ack session of a flow that went short. From b43_op_tx().
++ */
++void b43_ampdu_classify(struct ieee80211_sta *sta, struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct b43_ampdu_tx_tid *t;
++	u8 tid;
++
++	if (!sta || !ieee80211_is_data_qos(hdr->frame_control))
++		return;
++	tid = ieee80211_get_tid(hdr);
++	if (tid >= B43_AMPDU_TIDS)
++		return;
++	t = &((struct b43_sta *)sta->drv_priv)->tid[tid];
++	if (skb->len >= B43_AMPDU_BULK_LEN)
++		t->bulk++;
++	else
++		t->brief++;
++	if (t->bulk + t->brief >= B43_AMPDU_CLASSIFY_SPAN) {
++		t->bulk /= 2;
++		t->brief /= 2;
++	}
++	if (READ_ONCE(t->buf_size) && !t->stopping &&
++	    b43_ampdu_flow_brief(t)) {
++		t->stopping = true;
++		ieee80211_stop_tx_ba_session(sta, tid);
++	}
++}
++
++/*
++ * Send the frames at the head of @q as one A-MPDU. Returns 1 if they went
++ * out (or were dropped), 0 if the first frame is not for an A-MPDU (the
++ * caller sends it alone), -ENOSPC if the ring takes no A-MPDU now (the
++ * frames stay queued). Called from b43_tx_work() under wl->mutex.
++ */
++int b43_ampdu_tx(struct b43_wldev *dev, struct sk_buff_head *q,
++		 u8 queue_prio)
++{
++	struct b43_wl *wl = dev->wl;
++	struct sk_buff *skbs[B43_AMPDU_TX_MAX_MPDUS];
++	struct b43_txhdr_ampdu ampdu[B43_AMPDU_TX_MAX_MPDUS];
++	struct ieee80211_tx_info *first;
++	struct ieee80211_tx_rate *rates;
++	struct ieee80211_sta *sta;
++	struct b43_ampdu_tx_tid *t;
++	struct sk_buff *skb, *pos;
++	unsigned int n = 0, len = 0, pad = 0, max_n, max_len, spacing, i;
++	unsigned long flags;
++	u16 start;
++	u8 mcs;
++	bool bw40;
++	int err;
++
++	skb = skb_peek(q);
++	if (!skb || !dev->phy.nphy_ht || b43_using_pio_transfers(dev) ||
++	    !b43_ampdu_member(skb))
++		return 0;
++	first = IEEE80211_SKB_CB(skb);
++	rates = first->control.rates;
++
++	rcu_read_lock();
++	t = b43_ampdu_tid(wl, skb, &sta);
++	if (!t || !t->buf_size) {
++		rcu_read_unlock();
++		return 0;
++	}
++	/* After a few failed tries the member's A-MPDU uses the fallback */
++	if (t->retries[b43_ampdu_seq(skb) % B43_AMPDU_TX_WINDOW] >
++	    B43_AMPDU_TX_RR_LIMIT && rates[1].idx >= 0 &&
++	    (rates[1].flags & IEEE80211_TX_RC_MCS))
++		rates[0] = rates[1];
++	if (!(rates[0].flags & IEEE80211_TX_RC_MCS) || rates[0].idx < 0 ||
++	    rates[0].idx > 15) {
++		rcu_read_unlock();
++		return 0;
++	}
++	mcs = rates[0].idx;
++	max_n = min_t(unsigned int, b43_dma_tx_ampdu_room(dev, queue_prio),
++		      B43_AMPDU_TX_MAX_MPDUS);
++	if (!max_n) {
++		rcu_read_unlock();
++		return -ENOSPC;
++	}
++	/*
++	 * A rate control probe leads its own A-MPDU, so that minstrel samples
++	 * the rate as the data is sent: a lone MPDU gets through at rates
++	 * (40 MHz MCS 13-15) where an A-MPDU mostly fails. ampdu_probe_alone=1
++	 * restores the old lone-probe behaviour.
++	 */
++	if ((first->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE) &&
++	    b43_ampdu_probe_alone) {
++		rcu_read_unlock();
++		return 0;
++	}
++	max_len = (1 << (IEEE80211_HT_MAX_AMPDU_FACTOR +
++			 sta->ht_cap.ampdu_factor)) - 1;
++	bw40 = (rates[0].flags & IEEE80211_TX_RC_40_MHZ_WIDTH) &&
++	       b43_is_40mhz(dev);
++	spacing = b43_ampdu_tx_spacing(mcs, sta->ht_cap.ampdu_density, bw40);
++	if (bw40)
++		spacing = max_t(unsigned int, spacing, B43_AMPDU_TX_40_SPACING);
++	start = b43_ampdu_seq(skb);
++
++	spin_lock_irqsave(&q->lock, flags);
++	skb_queue_walk(q, pos) {
++		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(pos);
++		unsigned int mpdu, next_len;
++
++		if (n == max_n)
++			break;
++		if (n && (!b43_ampdu_member(pos) ||
++			  (info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE) ||
++			  !b43_ampdu_same_flow(skb, pos)))
++			break;
++		/* Inside the peer's window from the first member */
++		if (ieee80211_sn_sub(b43_ampdu_seq(pos), start) >= t->buf_size)
++			break;
++		/* Each MPDU follows a 4-byte delimiter and pads to 4 bytes */
++		mpdu = b43_tx_psdu_len(pos);
++		next_len = n ? len + pad + 4 + mpdu : 4 + mpdu;
++		if (n && (next_len > max_len || !b43_ampdu_tx_fits(mcs, next_len, bw40)))
++			break;
++		ampdu[n].ndelim = b43_ampdu_ndelim(mpdu, spacing);
++		pad = ALIGN(mpdu, 4) - mpdu + 4 * ampdu[n].ndelim;
++		len = next_len;
++		skbs[n++] = pos;
++	}
++	/*
++	 * A frame alone goes as an ordinary MPDU: the peer may answer an
++	 * A-MPDU of one MPDU with an ACK, which the microcode does not take
++	 * for its block ack (a third of them failed on a TCP ACK stream). It
++	 * waits while the ring is busy (b43_dma_tx_busy()), so that the frames
++	 * after it gather into an A-MPDU.
++	 */
++	if (n < 2) {
++		spin_unlock_irqrestore(&q->lock, flags);
++		rcu_read_unlock();
++		if (b43_dma_tx_busy(dev, queue_prio))
++			return -ENOSPC;
++		t->retries[start % B43_AMPDU_TX_WINDOW] = 0;
++		return 0;
++	}
++	for (i = 0; i < n; i++)
++		__skb_unlink(skbs[i], q);
++	spin_unlock_irqrestore(&q->lock, flags);
++	rcu_read_unlock();
++
++	/* Every member goes at the first member's rates */
++	for (i = 0; i < n; i++) {
++		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skbs[i]);
++
++		if (i)
++			memcpy(info->control.rates, first->control.rates,
++			       sizeof(info->control.rates));
++		/* b43's bounce buffer pointer overwrote it on a retry */
++		info->control.vif = wl->vif;
++		ampdu[i].first = !i;
++		ampdu[i].last = i == n - 1;
++		ampdu[i].len = len;
++	}
++	ampdu[n - 1].ndelim = 0;
++
++	err = b43_dma_tx_ampdu(dev, queue_prio, skbs, ampdu, n);
++	if (err == -ENOSPC) {
++		for (i = n; i-- > 0;)
++			skb_queue_head(q, skbs[i]);
++		return -ENOSPC;
++	}
++	if (unlikely(err)) {
++		/* No key any more, or no DMA mapping: drop them */
++		for (i = 0; i < n; i++)
++			ieee80211_free_txskb(wl->hw, skbs[i]);
++	}
++	return 1;
++}
++
++/* Put a retransmission back at the head of @q, behind the earlier
++ * retransmissions of its flow, so that the next A-MPDU is in order. */
++static void b43_ampdu_requeue(struct sk_buff_head *q, struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr;
++	struct sk_buff *pos;
++	unsigned long flags;
++	u16 seq = b43_ampdu_seq(skb);
++
++	spin_lock_irqsave(&q->lock, flags);
++	skb_queue_walk(q, pos) {
++		hdr = (struct ieee80211_hdr *)pos->data;
++		if (!ieee80211_has_retry(hdr->frame_control) ||
++		    !b43_ampdu_same_flow(skb, pos) ||
++		    !ieee80211_sn_less(b43_ampdu_seq(pos), seq))
++			break;
++	}
++	/* At the end of the walk pos is the list head: append */
++	__skb_queue_before(q, pos, skb);
++	spin_unlock_irqrestore(&q->lock, flags);
++}
++
++/*
++ * Complete one A-MPDU from its status: the members acknowledged in the
++ * block ack bitmap and those out of retries go to mac80211, the others back
++ * to the queue. One rate control sample for the A-MPDU rides on a completed
++ * member (minstrel_ht skips the other members). Under wl->mutex.
++ */
++void b43_ampdu_txstatus(struct b43_wldev *dev,
++			const struct b43_txstatus *status)
++{
++	struct b43_wl *wl = dev->wl;
++	struct ieee80211_sta *sta = NULL;
++	struct b43_ampdu_tx_tid *t = NULL;
++	struct sk_buff_head mpdus, done, retry;
++	struct sk_buff *skb, *bar = NULL;
++	struct ieee80211_tx_info *info;
++	struct ieee80211_tx_rate rate = { .idx = -1 };
++	unsigned int n = 0, acked = 0;
++	int prio;
++
++	__skb_queue_head_init(&mpdus);
++	prio = b43_dma_ampdu_complete(dev, status, &mpdus);
++	if (prio < 0)
++		return;
++
++	__skb_queue_head_init(&done);
++	__skb_queue_head_init(&retry);
++	rcu_read_lock();
++	while ((skb = __skb_dequeue(&mpdus))) {
++		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++		u8 *tries;
++
++		info = IEEE80211_SKB_CB(skb);
++		if (!n) {
++			t = b43_ampdu_tid(wl, skb, &sta);
++			rate = info->control.rates[0];
++		}
++		n++;
++		tries = t ? &t->retries[b43_ampdu_seq(skb) % B43_AMPDU_TX_WINDOW] :
++			    NULL;
++		if (b43_txstatus_mpdu_acked(status, skb)) {
++			acked++;
++			if (tries)
++				*tries = 0;
++			ieee80211_tx_info_clear_status(info);
++			info->flags |= IEEE80211_TX_STAT_ACK;
++			__skb_queue_tail(&done, skb);
++		} else if (t && t->buf_size && *tries < B43_AMPDU_TX_RETRY_LIMIT) {
++			/* A probe tries its rate once, then goes on as an
++			 * ordinary frame */
++			info->flags &= ~IEEE80211_TX_CTL_RATE_CTRL_PROBE;
++			(*tries)++;
++			hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_RETRY);
++			__skb_queue_tail(&retry, skb);
++		} else {
++			if (tries)
++				*tries = 0;
++			ieee80211_tx_info_clear_status(info);
++			__skb_queue_tail(&done, skb);
++			/* mac80211 sends a BAR past the last dropped member */
++			if (t && t->buf_size)
++				bar = skb;
++		}
++	}
++
++	if (t) {
++		skb = skb_peek(&done);
++		if (skb) {
++			info = IEEE80211_SKB_CB(skb);
++			info->flags |= IEEE80211_TX_STAT_AMPDU;
++			info->status.ampdu_len = min(n + t->rc_len, 255U);
++			info->status.ampdu_ack_len = min(acked + t->rc_acked, 255U);
++			info->status.rates[0].idx = rate.idx;
++			info->status.rates[0].flags = rate.flags;
++			info->status.rates[0].count = 1;
++			info->status.rates[1].idx = -1;
++			t->rc_len = 0;
++			t->rc_acked = 0;
++		} else {
++			t->rc_len = min(t->rc_len + n, 255U);
++			t->rc_acked = min(t->rc_acked + acked, 255U);
++		}
++	}
++	rcu_read_unlock();
++	if (bar)
++		IEEE80211_SKB_CB(bar)->flags |= IEEE80211_TX_STAT_AMPDU_NO_BACK;
++
++	while ((skb = __skb_dequeue(&retry)))
++		b43_ampdu_requeue(&wl->tx_queue[prio], skb);
++	while ((skb = __skb_dequeue(&done)))
++		ieee80211_tx_status(wl->hw, skb);
++	b43_dma_tx_wake(dev, prio);
++}
++
++/*
++ * mac80211's block ack sessions. RX: the microcode answers an A-MPDU with a
++ * block ack (b43_write_mac_bssid_templates() gives it our address) and
++ * mac80211 reorders. TX: b43_ampdu_tx() builds the A-MPDUs.
++ */
++int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++		     struct ieee80211_ampdu_params *params)
++{
++	struct b43_wl *wl = hw_to_b43_wl(hw);
++	struct b43_sta *bsta = (struct b43_sta *)params->sta->drv_priv;
++	struct b43_ampdu_tx_tid *t = NULL;
++	struct b43_wldev *dev;
++	int err = -EOPNOTSUPP;
++
++	if (params->tid < B43_AMPDU_TIDS)
++		t = &bsta->tid[params->tid];
++
++	switch (params->action) {
++	case IEEE80211_AMPDU_RX_START:
++	case IEEE80211_AMPDU_TX_START:
++		b43_lock(wl);
++		dev = wl->current_dev;
++		if (dev && b43_status(dev) >= B43_STAT_STARTED &&
++		    dev->phy.nphy_ht &&
++		    (params->action == IEEE80211_AMPDU_RX_START ||
++		     (t && modparam_ampdu_tx && !b43_using_pio_transfers(dev))))
++			err = 0;
++		/* No session for a flow of TCP ACKs; mac80211 asks again
++		 * later, by when it may carry bulk data */
++		if (!err && params->action == IEEE80211_AMPDU_TX_START &&
++		    b43_ampdu_flow_brief(t))
++			err = -EBUSY;
++		if (!err && params->action == IEEE80211_AMPDU_TX_START) {
++			t->stopping = false;
++			t->buf_size = 0;
++			memset(t->retries, 0, sizeof(t->retries));
++		}
++		b43_unlock(wl);
++		if (!err && params->action == IEEE80211_AMPDU_TX_START)
++			ieee80211_start_tx_ba_cb_irqsafe(vif, params->sta->addr,
++							 params->tid);
++		return err;
++	case IEEE80211_AMPDU_TX_OPERATIONAL:
++		if (!t)
++			return -EOPNOTSUPP;
++		b43_lock(wl);
++		t->buf_size = min_t(u16, params->buf_size, B43_AMPDU_TX_WINDOW);
++		b43_unlock(wl);
++		return 0;
++	case IEEE80211_AMPDU_TX_STOP_CONT:
++	case IEEE80211_AMPDU_TX_STOP_FLUSH:
++	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
++		/* Queued members go out as ordinary frames */
++		if (t) {
++			b43_lock(wl);
++			t->buf_size = 0;
++			b43_unlock(wl);
++		}
++		if (params->action == IEEE80211_AMPDU_TX_STOP_CONT)
++			ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr,
++							params->tid);
++		return 0;
++	case IEEE80211_AMPDU_RX_STOP:
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
+diff -urN a/drivers/net/wireless/broadcom/b43/ampdu.h b/drivers/net/wireless/broadcom/b43/ampdu.h
+--- a/drivers/net/wireless/broadcom/b43/ampdu.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/wireless/broadcom/b43/ampdu.h	2026-12-07 19:34:42.380771041 +0200
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef B43_AMPDU_H_
++#define B43_AMPDU_H_
++
++#include <linux/skbuff.h>
++#include <linux/types.h>
++#include <net/mac80211.h>
++
++struct b43_wldev;
++struct b43_txstatus;
++
++#define B43_AMPDU_TX_WINDOW	64
++#define B43_AMPDU_TX_MAX_MPDUS	32
++/* The data TIDs */
++#define B43_AMPDU_TIDS		8
++
++/* TX block ack state of one TID of a station, under wl->mutex */
++struct b43_ampdu_tx_tid {
++	/* Negotiated window, 0 while no session is operational */
++	u8 buf_size;
++	/* Driver retransmissions, by sequence number modulo the window */
++	u8 retries[B43_AMPDU_TX_WINDOW];
++	/* A-MPDUs whose members all went back for a retry: their rate
++	 * control sample rides on the next completed member */
++	u8 rc_len;
++	u8 rc_acked;
++	/* Recent data frames to the station on this TID, full sized and
++	 * short (TCP ACKs), halved as they add up; lockless estimates */
++	u16 bulk;
++	u16 brief;
++	/* The session's stop was asked for, the flow went short */
++	bool stopping;
++};
++
++/* mac80211's per-station driver data */
++struct b43_sta {
++	struct b43_ampdu_tx_tid tid[B43_AMPDU_TIDS];
++};
++
++int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++		     struct ieee80211_ampdu_params *params);
++int b43_ampdu_tx(struct b43_wldev *dev, struct sk_buff_head *q,
++		 u8 queue_prio);
++void b43_ampdu_classify(struct ieee80211_sta *sta, struct sk_buff *skb);
++void b43_ampdu_txstatus(struct b43_wldev *dev,
++			const struct b43_txstatus *status);
++
++#endif /* B43_AMPDU_H_ */
+diff -urN a/drivers/net/wireless/broadcom/b43/b43.h b/drivers/net/wireless/broadcom/b43/b43.h
+--- a/drivers/net/wireless/broadcom/b43/b43.h	2026-12-07 19:34:43.972072141 +0200
++++ b/drivers/net/wireless/broadcom/b43/b43.h	2026-12-07 19:34:42.447959407 +0200
+@@ -16,6 +16,7 @@
+ #include "rfkill.h"
+ #include "bus.h"
+ #include "lo.h"
++#include "ampdu.h"
+ #include "phy_common.h"
+ 
+ 
+@@ -28,6 +29,8 @@
+ /* MMIO offsets */
+ #define B43_MMIO_DMA0_REASON		0x20
+ #define B43_MMIO_DMA0_IRQ_MASK		0x24
++/* DMA0 (RX) interrupt events: errors, descriptor underrun, RX done */
++#define B43_DMA0_IRQ_MASK_DEF		0x0001FC00
+ #define B43_MMIO_DMA1_REASON		0x28
+ #define B43_MMIO_DMA1_IRQ_MASK		0x2C
+ #define B43_MMIO_DMA2_REASON		0x30
+@@ -265,10 +268,10 @@
+ #define B43_SHM_SH_TSSI_OFDM_G		0x0070	/* TSSI for last 4 OFDM frames (32bit) */
+ #define  B43_TSSI_MAX			0x7F	/* Max value for one TSSI value */
+ /* SHM_SHARED TX FIFO variables */
+-#define B43_SHM_SH_SIZE01		0x0098	/* TX FIFO size for FIFO 0 (low) and 1 (high) */
+-#define B43_SHM_SH_SIZE23		0x009A	/* TX FIFO size for FIFO 2 and 3 */
+-#define B43_SHM_SH_SIZE45		0x009C	/* TX FIFO size for FIFO 4 and 5 */
+-#define B43_SHM_SH_SIZE67		0x009E	/* TX FIFO size for FIFO 6 and 7 */
++#define B43_SHM_SH_FIFOSIZE0		0x0098	/* TX FIFO sizes (256-byte blocks): BE */
++#define B43_SHM_SH_FIFOSIZE1		0x009A	/* VI */
++#define B43_SHM_SH_FIFOSIZE2		0x009C	/* VO (high byte), BK (low byte) */
++#define B43_SHM_SH_FIFOSIZE3		0x009E	/* ATIM (high byte), BCMC (low byte) */
+ /* SHM_SHARED background noise */
+ #define B43_SHM_SH_JSSI0		0x0088	/* Measure JSSI 0 */
+ #define B43_SHM_SH_JSSI1		0x008A	/* Measure JSSI 1 */
+@@ -309,6 +312,9 @@
+ #define B43_SHM_SH_PRSSIDLEN		0x0048	/* Probe Response SSID length */
+ #define B43_SHM_SH_PRTLEN		0x004A	/* Probe Response template length */
+ #define B43_SHM_SH_PRMAXTIME		0x0074	/* Probe Response max time */
++#define B43_SHM_SH_WATCHDOG_8TU	0x003C	/* MIMO receive watchdog */
++#define B43_SHM_SH_MIMO_MAXSYM	0x00BA	/* MIMO receive limit */
++#define B43_RAM_BA_TA		0x0048	/* Block ack TX address (template RAM) */
+ #define B43_SHM_SH_PRPHYCTL		0x0188	/* Probe Response PHY TX control word */
+ /* SHM_SHARED rate tables */
+ #define B43_SHM_SH_OFDMDIRECT		0x01C0	/* Pointer to OFDM direct map */
+@@ -827,6 +833,17 @@
+ struct b43_wldev {
+ 	struct b43_bus_dev *dev;
+ 	struct b43_wl *wl;
++	/* The last HT-SIG received, for the later MPDUs of an A-MPDU */
++	u8 rx_ht_sig[6];
++	/* An acked A-MPDU's TX status, until its block ack bitmap comes */
++	u32 ampdu_txstat[2];
++	bool ampdu_txstat_pending;
++	/* The TX status interrupt is masked and the NAPI poll takes the
++	 * statuses (b43_napi_txstatus()); under wl->hardirq_lock */
++	bool txok_napi;
++	/* Set by the hard IRQ handler each time it hands a TX_OK to the poll;
++	 * cleared before the poll reads the FIFO. Under wl->hardirq_lock */
++	bool txok_again;
+ 	/* a completion event structure needed if this call is asynchronous */
+ 	struct completion fw_load_complete;
+ 
+@@ -863,6 +880,8 @@
+ 	/* Reason code of the last interrupt. */
+ 	u32 irq_reason;
+ 	u32 dma_reason[6];
++	/* RX descriptor underrun seen by the hard IRQ handler (NAPI RX) */
++	bool rx_uflow;
+ 	/* The currently active generic-interrupt mask. */
+ 	u32 irq_mask;
+ 
+@@ -874,6 +893,11 @@
+ 	/* Periodic tasks */
+ 	struct delayed_work periodic_work;
+ 	unsigned int periodic_state;
++	/* TX hang watchdog: TX statuses seen, and the count at the last check */
++	unsigned int txstat_seen, txstat_last;
++	unsigned int txhang_restarts;
++	unsigned int txhang_quiet;
++	struct delayed_work txhang_work;
+ 
+ 	struct work_struct restart_work;
+ 
+@@ -898,9 +922,14 @@
+ };
+ 
+ /* Data structure for the WLAN parts (802.11 cores) of the b43 chip. */
++/* Frames a TX queue of b43 holds before mac80211's is stopped */
++#define B43_TXQ_MAX	128
++
+ struct b43_wl {
+ 	/* Pointer to the active wireless device on this chip */
+ 	struct b43_wldev *current_dev;
++	/* The 2 GHz band with HT capabilities, when the PHY runs HT */
++	struct ieee80211_supported_band band_2ghz_ht;
+ 	/* Pointer to the ieee80211 hardware data structure */
+ 	struct ieee80211_hw *hw;
+ 
+@@ -909,6 +938,24 @@
+ 	/* Hard-IRQ spinlock. This lock protects things used in the hard-IRQ
+ 	 * handler, only. This basically is just the IRQ mask register. */
+ 	spinlock_t hardirq_lock;
++	/* RX in NAPI (softirq), as wl does: the hard IRQ handler masks the
++	 * RX DMA interrupt and schedules the poll, which hands the frames to
++	 * mac80211 and unmasks it when the ring is empty. The dummy netdev
++	 * only carries the NAPI context. */
++	struct net_device napi_dev;
++	struct napi_struct napi;
++	bool rx_napi;		/* NAPI RX in use (DMA, not SDIO) */
++	/* Frames taken off the RX ring in this poll, handed to mac80211 as
++	 * a batch after the ring walk: the CPU's 32 KB I-cache keeps one
++	 * stage's code (DMA ring, mac80211, network stack) warm per batch */
++	struct sk_buff_head rx_batch;
++	/* TX statuses in the NAPI poll, without wl->mutex: while a
++	 * b43_lock() holder has the mutex (tx_block), the poll leaves them
++	 * to b43_unlock() (tx_deferred). Everything else that touches the
++	 * TX path runs under b43_lock(). */
++	spinlock_t tx_lock;
++	unsigned int tx_block;
++	bool tx_deferred;
+ 
+ 	/* Set this if we call ieee80211_register_hw() and check if we call
+ 	 * ieee80211_unregister_hw(). */
+@@ -956,6 +1003,8 @@
+ 	 * This is scheduled when we determine that the actual TX output
+ 	 * power doesn't match what we want. */
+ 	struct work_struct txpower_adjust_work;
++	/* b43_phy_txpower_check() deferred from atomic TX status handling. */
++	struct work_struct txpower_check_work;
+ 
+ 	/* Packet transmit work */
+ 	struct work_struct tx_work;
+@@ -965,6 +1014,15 @@
+ 
+ 	/* Flag that implement the queues stopping. */
+ 	bool tx_queue_stopped[B43_QOS_QUEUE_NUM];
++	/* Stopped by b43_op_tx() at B43_TXQ_MAX queued frames */
++	bool tx_queue_full[B43_QOS_QUEUE_NUM];
++	/* DMA TX frames in flight: their TX status will feed the rings (in
++	 * the interrupt thread), so b43_op_tx() need not wake tx_work.
++	 * Written under wl->mutex. */
++	bool tx_busy;
++	/* A TX status freed ring room: drain the queues at the end of the
++	 * interrupt thread */
++	bool tx_drain;
+ 
+ 	/* firmware loading work */
+ 	struct work_struct firmware_load;
+@@ -1109,4 +1167,8 @@
+ #define Q52_FMT		"%u.%u"
+ #define Q52_ARG(q52)	Q52_TO_INT(q52), ((((q52) & 0x3) * 100) / 4)
+ 
++/* wl->mutex, with the NAPI poll's TX status handling kept out */
++void b43_lock(struct b43_wl *wl);
++void b43_unlock(struct b43_wl *wl);
++
+ #endif /* B43_H_ */
+diff -urN a/drivers/net/wireless/broadcom/b43/debugfs.c b/drivers/net/wireless/broadcom/b43/debugfs.c
+--- a/drivers/net/wireless/broadcom/b43/debugfs.c	2026-12-07 19:34:43.939563676 +0200
++++ b/drivers/net/wireless/broadcom/b43/debugfs.c	2026-12-07 19:34:42.424445783 +0200
+@@ -518,7 +518,7 @@
+ 	if (!dev)
+ 		return -ENODEV;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = -ENODEV;
+ 		goto out_unlock;
+@@ -558,7 +558,7 @@
+ 		dfile->data_len = 0;
+ 	}
+ out_unlock:
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return err ? err : ret;
+ }
+@@ -580,7 +580,7 @@
+ 	if (!dev)
+ 		return -ENODEV;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = -ENODEV;
+ 		goto out_unlock;
+@@ -609,7 +609,7 @@
+ out_freepage:
+ 	free_page((unsigned long)buf);
+ out_unlock:
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return err ? err : count;
+ }
+diff -urN a/drivers/net/wireless/broadcom/b43/dma.c b/drivers/net/wireless/broadcom/b43/dma.c
+--- a/drivers/net/wireless/broadcom/b43/dma.c	2026-12-07 19:34:43.972452154 +0200
++++ b/drivers/net/wireless/broadcom/b43/dma.c	2026-12-07 19:34:42.407072005 +0200
+@@ -868,7 +868,8 @@
+ 	if (!ring)
+ 		goto out;
+ 
+-	ring->nr_slots = B43_RXRING_SLOTS;
++	ring->nr_slots = clamp(b43_modparam_rx_slots, B43_RXRING_SLOTS,
++			       B43_TXRING_SLOTS);
+ 	if (for_tx)
+ 		ring->nr_slots = B43_TXRING_SLOTS;
+ 
+@@ -1249,7 +1250,8 @@
+ }
+ 
+ static int dma_tx_fragment(struct b43_dmaring *ring,
+-			   struct sk_buff *skb)
++			   struct sk_buff *skb,
++			   const struct b43_txhdr_ampdu *ampdu)
+ {
+ 	const struct b43_dma_ops *ops = ring->ops;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+@@ -1279,7 +1281,7 @@
+ 	header = &(ring->txhdr_cache[(slot / TX_SLOTS_PER_FRAME) * hdrsize]);
+ 	cookie = generate_cookie(ring, slot);
+ 	err = b43_generate_txhdr(ring->dev, header,
+-				 skb, info, cookie);
++				 skb, info, cookie, ampdu);
+ 	if (unlikely(err)) {
+ 		ring->current_slot = old_top_slot;
+ 		ring->used_slots = old_used_slots;
+@@ -1329,6 +1331,10 @@
+ 	}
+ 
+ 	ops->fill_descriptor(ring, desc, meta->dmaaddr, skb->len, 0, 1, 1);
++	if (ampdu) {
++		meta->ampdu = true;
++		meta->ampdu_last = ampdu->last;
++	}
+ 
+ 	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) {
+ 		/* Tell the firmware about the cookie of the last
+@@ -1336,7 +1342,9 @@
+ 		b43_shm_write16(ring->dev, B43_SHM_SHARED,
+ 				B43_SHM_SH_MCASTCOOKIE, cookie);
+ 	}
+-	/* Now transfer the whole frame. */
++	/* Now transfer the whole frame, or the A-MPDU after its last member */
++	if (ampdu && !ampdu->last)
++		return 0;
+ 	wmb();
+ 	ops->poke_tx(ring, next_slot(ring, slot));
+ 	return 0;
+@@ -1445,7 +1453,7 @@
+ 	 * static, so we don't need to store it per frame. */
+ 	ring->queue_prio = skb_get_queue_mapping(skb);
+ 
+-	err = dma_tx_fragment(ring, skb);
++	err = dma_tx_fragment(ring, skb, NULL);
+ 	if (unlikely(err == -ENOKEY)) {
+ 		/* Drop this packet, as we don't have the encryption key
+ 		 * anymore and must not transmit it unencrypted. */
+@@ -1473,6 +1481,171 @@
+ 	return err;
+ }
+ 
++/* Frames of an A-MPDU the ring of @queue_prio takes now */
++unsigned int b43_dma_tx_ampdu_room(struct b43_wldev *dev, u8 queue_prio)
++{
++	struct b43_dmaring *ring = select_ring_by_priority(dev, queue_prio);
++
++	if (ring->stopped || ring->ampdu_pending >= B43_AMPDU_TX_MAX_PENDING)
++		return 0;
++	/* Keep room for one more frame, as b43_dma_tx() does */
++	return max(free_slots(ring) / TX_SLOTS_PER_FRAME - 1, 0);
++}
++
++/* Whether the ring of @queue_prio is busy enough for a lone frame to wait
++ * for more: an A-MPDU or two frames in flight */
++bool b43_dma_tx_busy(struct b43_wldev *dev, u8 queue_prio)
++{
++	struct b43_dmaring *ring = select_ring_by_priority(dev, queue_prio);
++
++	return ring->ampdu_pending ||
++	       ring->used_slots >= 2 * TX_SLOTS_PER_FRAME;
++}
++
++/* Take back the slots after @old_used_slots that were not handed over */
++static void dma_tx_unwind(struct b43_dmaring *ring, int old_used_slots)
++{
++	const struct b43_dma_ops *ops = ring->ops;
++	struct b43_dmadesc_meta *meta;
++
++	while (ring->used_slots > old_used_slots) {
++		ops->idx2desc(ring, ring->current_slot, &meta);
++		if (meta->skb) {
++			struct b43_private_tx_info *priv_info =
++			     b43_get_priv_tx_info(IEEE80211_SKB_CB(meta->skb));
++
++			unmap_descbuffer(ring, meta->dmaaddr, meta->skb->len, 1);
++			kfree(priv_info->bouncebuffer);
++			priv_info->bouncebuffer = NULL;
++		} else {
++			unmap_descbuffer(ring, meta->dmaaddr,
++					 b43_txhdr_size(ring->dev), 1);
++		}
++		memset(meta, 0, sizeof(*meta));
++		ring->current_slot = prev_slot(ring, ring->current_slot);
++		ring->used_slots--;
++	}
++}
++
++/*
++ * Post the @n members of one A-MPDU, all or none: the hardware starts on it
++ * after the last one. Returns @n, or the index of the member that could not
++ * be posted (none of them is then), with its error in *err.
++ */
++int b43_dma_tx_ampdu(struct b43_wldev *dev, u8 queue_prio,
++		     struct sk_buff **skbs,
++		     const struct b43_txhdr_ampdu *ampdu, unsigned int n)
++{
++	struct b43_dmaring *ring = select_ring_by_priority(dev, queue_prio);
++	int old_used_slots = ring->used_slots;
++	unsigned int i;
++	int err;
++
++	if (free_slots(ring) < (n + 1) * TX_SLOTS_PER_FRAME)
++		return -ENOSPC;
++	ring->queue_prio = queue_prio;
++	for (i = 0; i < n; i++) {
++		err = dma_tx_fragment(ring, skbs[i], &ampdu[i]);
++		if (unlikely(err)) {
++			dma_tx_unwind(ring, old_used_slots);
++			if (err != -ENOKEY)
++				b43err(dev->wl, "DMA tx mapping failure\n");
++			return err;
++		}
++	}
++	ring->ampdu_pending++;
++	if (free_slots(ring) < TX_SLOTS_PER_FRAME) {
++		ieee80211_stop_queue(dev->wl->hw, queue_prio);
++		dev->wl->tx_queue_stopped[queue_prio] = 1;
++		ring->stopped = true;
++	}
++	return 0;
++}
++
++/*
++ * The members of the A-MPDU whose single status this is, in order, their
++ * slots freed. Returns the ring's queue, or -1 when the status matches no
++ * A-MPDU at the ring's start.
++ */
++int b43_dma_ampdu_complete(struct b43_wldev *dev,
++			   const struct b43_txstatus *status,
++			   struct sk_buff_head *mpdus)
++{
++	const struct b43_dma_ops *ops;
++	struct b43_dmaring *ring;
++	struct b43_dmadesc_meta *meta;
++	int slot, firstused;
++	bool last = false;
++
++	ring = parse_cookie(dev, status->cookie, &slot);
++	if (unlikely(!ring))
++		return -1;
++	ops = ring->ops;
++	firstused = ring->current_slot - ring->used_slots + 1;
++	if (firstused < 0)
++		firstused = ring->nr_slots + firstused;
++	if (unlikely(slot != firstused || ring->used_slots < 2)) {
++		b43dbg(dev->wl, "A-MPDU TX status for slot %d, not %d, ring %d\n",
++		       slot, firstused, ring->index);
++		return -1;
++	}
++	ops->idx2desc(ring, next_slot(ring, slot), &meta);
++	if (unlikely(!meta->ampdu)) {
++		/* Not sent as an A-MPDU: complete it as one frame */
++		b43_dma_handle_txstatus(dev, status);
++		return -1;
++	}
++
++	while (!last && ring->used_slots >= 2) {
++		struct ieee80211_tx_info *info;
++		struct b43_private_tx_info *priv_info;
++		struct sk_buff *skb;
++
++		ops->idx2desc(ring, next_slot(ring, slot), &meta);
++		skb = meta->skb;
++		if (unlikely(!meta->ampdu || !skb ||
++			     b43_dma_ptr_is_poisoned(skb))) {
++			b43dbg(dev->wl, "A-MPDU TX status ends at slot %d, ring %d\n",
++			       slot, ring->index);
++			break;
++		}
++		last = meta->ampdu_last;
++		info = IEEE80211_SKB_CB(skb);
++		priv_info = b43_get_priv_tx_info(info);
++		unmap_descbuffer(ring, meta->dmaaddr, skb->len, 1);
++		kfree(priv_info->bouncebuffer);
++		priv_info->bouncebuffer = NULL;
++		meta->skb = B43_DMA_PTR_POISON;
++		ops->idx2desc(ring, slot, &meta);
++		unmap_descbuffer(ring, meta->dmaaddr, b43_txhdr_size(dev), 1);
++		ring->used_slots -= 2;
++		slot = next_slot(ring, next_slot(ring, slot));
++#ifdef CPTCFG_B43_DEBUG
++		if (b43_txstatus_mpdu_acked(status, skb))
++			ring->nr_succeed_tx_packets++;
++		else
++			ring->nr_failed_tx_packets++;
++		ring->nr_total_packet_tries++;
++#endif
++		__skb_queue_tail(mpdus, skb);
++	}
++	if (ring->ampdu_pending)
++		ring->ampdu_pending--;
++	if (ring->stopped && free_slots(ring) >= TX_SLOTS_PER_FRAME)
++		ring->stopped = false;
++	return ring->queue_prio;
++}
++
++/* As b43_dma_handle_txstatus() ends: let the queue run again */
++void b43_dma_tx_wake(struct b43_wldev *dev, u8 queue_prio)
++{
++	if (dev->wl->tx_queue_stopped[queue_prio])
++		dev->wl->tx_queue_stopped[queue_prio] = 0;
++	else
++		ieee80211_wake_queue(dev->wl->hw, queue_prio);
++	dev->wl->tx_drain = true;
++}
++
+ void b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 			     const struct b43_txstatus *status)
+ {
+@@ -1637,8 +1810,20 @@
+ 			b43dbg(dev->wl, "Woke up TX ring %d\n", ring->index);
+ 		}
+ 	}
+-	/* Add work to the queue. */
+-	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
++	/* The interrupt thread feeds the rings after the TX status */
++	dev->wl->tx_drain = true;
++}
++
++/* Whether no TX ring holds a frame (under wl->mutex) */
++bool b43_dma_tx_idle(struct b43_wldev *dev)
++{
++	struct b43_dma *dma = &dev->dma;
++
++	return !dma->tx_ring_AC_BK->used_slots &&
++	       !dma->tx_ring_AC_BE->used_slots &&
++	       !dma->tx_ring_AC_VI->used_slots &&
++	       !dma->tx_ring_AC_VO->used_slots &&
++	       !dma->tx_ring_mcast->used_slots;
+ }
+ 
+ static void dma_rx(struct b43_dmaring *ring, int *slot)
+@@ -1746,6 +1931,28 @@
+ 	ring->ops->set_current_rxslot(ring, previous_slot);
+ }
+ 
++/* RX for the NAPI poll: at most budget frames; returns how many. */
++int b43_dma_rx_budget(struct b43_dmaring *ring, int budget)
++{
++	const struct b43_dma_ops *ops = ring->ops;
++	int slot, current_slot;
++	int done = 0;
++
++	current_slot = ops->get_current_rxslot(ring);
++	slot = ring->current_slot;
++	while (slot != current_slot && done < budget) {
++		dma_rx(ring, &slot);	/* moves slot past extra buffers only */
++		slot = next_slot(ring, slot);
++		update_max_used_slots(ring, ++done);
++		if (slot == current_slot)	/* more arrived meanwhile? */
++			current_slot = ops->get_current_rxslot(ring);
++	}
++	wmb();
++	ops->set_current_rxslot(ring, slot);
++	ring->current_slot = slot;
++	return done;
++}
++
+ void b43_dma_rx(struct b43_dmaring *ring)
+ {
+ 	const struct b43_dma_ops *ops = ring->ops;
+diff -urN a/drivers/net/wireless/broadcom/b43/dma.h b/drivers/net/wireless/broadcom/b43/dma.h
+--- a/drivers/net/wireless/broadcom/b43/dma.h	2026-12-07 19:34:43.972787287 +0200
++++ b/drivers/net/wireless/broadcom/b43/dma.h	2026-12-07 19:34:42.407425233 +0200
+@@ -170,7 +170,8 @@
+ 
+ /* DMA engine tuning knobs */
+ #define B43_TXRING_SLOTS		256
+-#define B43_RXRING_SLOTS		32
++#define B43_RXRING_SLOTS		128
++extern int b43_modparam_rx_slots;
+ #define B43_DMA0_RX_FW598_BUFSIZE	(B43_DMA0_RX_FW598_FO + IEEE80211_MAX_FRAME_LEN)
+ #define B43_DMA0_RX_FW351_BUFSIZE	(B43_DMA0_RX_FW351_FO + IEEE80211_MAX_FRAME_LEN)
+ 
+@@ -190,6 +191,9 @@
+ 	dma_addr_t dmaaddr;
+ 	/* ieee80211 TX status. Only used once per 802.11 frag. */
+ 	bool is_last_fragment;
++	/* The frame is an A-MPDU member, the last one */
++	bool ampdu;
++	bool ampdu_last;
+ };
+ 
+ struct b43_dmaring;
+@@ -260,6 +264,8 @@
+ 	/* The QOS priority assigned to this ring. Only used for TX rings.
+ 	 * This is the mac80211 "queue" value. */
+ 	u8 queue_prio;
++	/* A-MPDUs posted that await their TX status */
++	u8 ampdu_pending;
+ 	struct b43_wldev *dev;
+ #ifdef CPTCFG_B43_DEBUG
+ 	/* Maximum number of used slots. */
+@@ -296,9 +302,24 @@
+ void b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 			     const struct b43_txstatus *status);
+ 
++struct b43_txhdr_ampdu;
++/* A-MPDUs a ring holds before the next one is built */
++#define B43_AMPDU_TX_MAX_PENDING	2
++unsigned int b43_dma_tx_ampdu_room(struct b43_wldev *dev, u8 queue_prio);
++bool b43_dma_tx_busy(struct b43_wldev *dev, u8 queue_prio);
++int b43_dma_tx_ampdu(struct b43_wldev *dev, u8 queue_prio,
++		     struct sk_buff **skbs,
++		     const struct b43_txhdr_ampdu *ampdu, unsigned int n);
++int b43_dma_ampdu_complete(struct b43_wldev *dev,
++			   const struct b43_txstatus *status,
++			   struct sk_buff_head *mpdus);
++void b43_dma_tx_wake(struct b43_wldev *dev, u8 queue_prio);
++bool b43_dma_tx_idle(struct b43_wldev *dev);
++
+ void b43_dma_handle_rx_overflow(struct b43_dmaring *ring);
+ 
+ void b43_dma_rx(struct b43_dmaring *ring);
++int b43_dma_rx_budget(struct b43_dmaring *ring, int budget);
+ 
+ void b43_dma_direct_fifo_rx(struct b43_wldev *dev,
+ 			    unsigned int engine_index, bool enable);
+diff -urN a/drivers/net/wireless/broadcom/b43/leds.c b/drivers/net/wireless/broadcom/b43/leds.c
+--- a/drivers/net/wireless/broadcom/b43/leds.c	2026-12-07 19:34:43.939717018 +0200
++++ b/drivers/net/wireless/broadcom/b43/leds.c	2026-12-07 19:34:42.424657520 +0200
+@@ -91,7 +91,7 @@
+ 	struct b43_wl *wl = container_of(leds, struct b43_wl, leds);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED))
+ 		goto out_unlock;
+@@ -102,7 +102,7 @@
+ 	b43_led_update(dev, &wl->leds.led_assoc);
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Callback from the LED subsystem. */
+diff -urN a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+--- a/drivers/net/wireless/broadcom/b43/main.c	2026-12-07 19:34:43.988110119 +0200
++++ b/drivers/net/wireless/broadcom/b43/main.c	2026-12-07 19:34:42.452074615 +0200
+@@ -113,11 +113,29 @@
+ 
+ static int modparam_qos = 1;
+ module_param_named(qos, modparam_qos, int, 0444);
++
++static int modparam_ht;
++module_param_named(ht, modparam_ht, int, 0444);
++MODULE_PARM_DESC(ht, "802.11n (HT20, A-MPDU, experimental) on the N-PHYs it was tested on: 0=off (default), 1=MCS 0-15, 2=send one stream (MCS 0-7)");
+ MODULE_PARM_DESC(qos, "Enable QOS support (default on)");
+ 
+-static int modparam_btcoex = 1;
++static int modparam_ht_sgi = 1;
++module_param_named(ht_sgi, modparam_ht_sgi, int, 0444);
++MODULE_PARM_DESC(ht_sgi, "802.11n short guard interval at 20 MHz (1, default) or not (0)");
++
++/* RX ring slots: 32 overflows the RX FIFO at 40 MHz (a 64-MPDU A-MPDU
++ * arrives within 1-2 ms), and the microcode then wedges */
++int b43_modparam_rx_slots = 256;
++module_param_named(rx_slots, b43_modparam_rx_slots, int, 0444);
++MODULE_PARM_DESC(rx_slots, "RX DMA ring slots (32-256, default 256)");
++
++static int modparam_ht40;
++module_param_named(ht40, modparam_ht40, int, 0444);
++MODULE_PARM_DESC(ht40, "802.11n 40 MHz channels on radio 2057 rev 13 (experimental, 0 default)");
++
++static int modparam_btcoex;
+ module_param_named(btcoex, modparam_btcoex, int, 0444);
+-MODULE_PARM_DESC(btcoex, "Enable Bluetooth coexistence (default on)");
++MODULE_PARM_DESC(btcoex, "Enable Bluetooth coexistence (default off)");
+ 
+ int b43_modparam_verbose = B43_VERBOSITY_DEFAULT;
+ module_param_named(verbose, b43_modparam_verbose, int, 0644);
+@@ -720,6 +738,11 @@
+ 		tmp |= (u32) (mac_bssid[i + 3]) << 24;
+ 		b43_ram_write(dev, 0x20 + i, tmp);
+ 	}
++	/* The microcode sends block acks with the TA from template RAM 0x48 */
++	if (dev->phy.nphy_ht) {
++		b43_ram_write(dev, B43_RAM_BA_TA, get_unaligned_le32(mac));
++		b43_ram_write(dev, B43_RAM_BA_TA + 4, get_unaligned_le16(mac + 4));
++	}
+ }
+ 
+ static void b43_upload_card_macaddress(struct b43_wldev *dev)
+@@ -1257,7 +1280,9 @@
+ 	/* Put PHY into reset */
+ 	flags = bcma_aread32(dev->dev->bdev, BCMA_IOCTL);
+ 	flags |= B43_BCMA_IOCTL_PHY_RESET;
+-	flags |= B43_BCMA_IOCTL_PHY_BW_20MHZ; /* Make 20 MHz def */
++	flags &= ~B43_BCMA_IOCTL_PHY_BW;
++	flags |= dev->phy.bw40 ? B43_BCMA_IOCTL_PHY_BW_40MHZ :
++				 B43_BCMA_IOCTL_PHY_BW_20MHZ;
+ 	bcma_awrite32(dev->dev->bdev, BCMA_IOCTL, flags);
+ 	udelay(2);
+ 
+@@ -1350,30 +1375,76 @@
+ 	b43_write32(dev, B43_MMIO_MACCTL, macctl);
+ }
+ 
++static void b43_decode_txstatus(u32 v0, u32 v1, struct b43_txstatus *stat)
++{
++	u16 tmp;
++
++	stat->cookie = (v0 >> 16);
++	stat->seq = (v1 & 0x0000FFFF);
++	stat->phy_stat = ((v1 & 0x00FF0000) >> 16);
++	tmp = (v0 & 0x0000FFFF);
++	stat->frame_count = ((tmp & 0xF000) >> 12);
++	stat->rts_count = ((tmp & 0x0F00) >> 8);
++	stat->supp_reason = ((tmp & 0x001C) >> 2);
++	stat->pm_indicated = !!(tmp & 0x0080);
++	stat->intermediate = !!(tmp & 0x0040);
++	stat->for_ampdu = !!(tmp & 0x0020);
++	stat->acked = !!(tmp & 0x0002);
++	/* An A-MPDU's block ack bitmap starts at its first MPDU */
++	stat->ba_ssn = IEEE80211_SEQ_TO_SN(stat->seq);
++	stat->ba_bitmap = 0;
++}
++
+ static void handle_irq_transmit_status(struct b43_wldev *dev)
+ {
+ 	u32 v0, v1;
+-	u16 tmp;
+ 	struct b43_txstatus stat;
+ 
+ 	while (1) {
+ 		v0 = b43_read32(dev, B43_MMIO_XMITSTAT_0);
+-		if (!(v0 & 0x00000001))
+-			break;
+-		v1 = b43_read32(dev, B43_MMIO_XMITSTAT_1);
+-
+-		stat.cookie = (v0 >> 16);
+-		stat.seq = (v1 & 0x0000FFFF);
+-		stat.phy_stat = ((v1 & 0x00FF0000) >> 16);
+-		tmp = (v0 & 0x0000FFFF);
+-		stat.frame_count = ((tmp & 0xF000) >> 12);
+-		stat.rts_count = ((tmp & 0x0F00) >> 8);
+-		stat.supp_reason = ((tmp & 0x001C) >> 2);
+-		stat.pm_indicated = !!(tmp & 0x0080);
+-		stat.intermediate = !!(tmp & 0x0040);
+-		stat.for_ampdu = !!(tmp & 0x0020);
+-		stat.acked = !!(tmp & 0x0002);
++		if (dev->ampdu_txstat_pending) {
++			/* The block ack bitmap follows an acked A-MPDU's
++			 * status as a second package (as b43-next reads it) */
++			if (!(v0 & 0x00000001)) {
++				int i;
++
++				for (i = 0; i < 10 && !(v0 & 1); i++) {
++					udelay(1);
++					v0 = b43_read32(dev, B43_MMIO_XMITSTAT_0);
++				}
++				if (!(v0 & 1))
++					break;
++			}
++			v1 = b43_read32(dev, B43_MMIO_XMITSTAT_1);
++			b43_decode_txstatus(dev->ampdu_txstat[0],
++					    dev->ampdu_txstat[1], &stat);
++			dev->ampdu_txstat_pending = false;
++			if ((v0 & 0x0060) == 0x0020) {
++				stat.ba_bitmap = stat.frame_count |
++					((u64)((v0 >> 1) & 0xF) << 4) |
++					((u64)(v0 >> 8) << 8) |
++					((u64)v1 << 32);
++				b43_handle_txstatus(dev, &stat);
++				continue;
++			}
++			/* Not a bitmap: complete without the block ack and
++			 * take this pair as a new status */
++			b43dbg(dev->wl, "Missing A-MPDU block ack status 0x%08X\n", v0);
++			b43_handle_txstatus(dev, &stat);
++		} else {
++			if (!(v0 & 0x00000001))
++				break;
++			v1 = b43_read32(dev, B43_MMIO_XMITSTAT_1);
++		}
+ 
++		b43_decode_txstatus(v0, v1, &stat);
++		if (stat.for_ampdu && stat.acked) {
++			/* Bitmap bits 0-3 take the frame count's place */
++			dev->ampdu_txstat[0] = v0;
++			dev->ampdu_txstat[1] = v1;
++			dev->ampdu_txstat_pending = true;
++			continue;
++		}
+ 		b43_handle_txstatus(dev, &stat);
+ 	}
+ }
+@@ -1382,6 +1453,8 @@
+ {
+ 	u32 dummy;
+ 
++	dev->ampdu_txstat_pending = false;
++
+ 	if (dev->dev->core_rev < 5)
+ 		return;
+ 	/* Read all entries from the microcode TXstatus FIFO
+@@ -1794,6 +1867,13 @@
+ 	}
+ }
+ 
++/* The interrupt mask to restore: without TX_OK while the NAPI poll owns the
++ * TX statuses. Under wl->hardirq_lock. */
++static u32 b43_irq_mask_now(struct b43_wldev *dev)
++{
++	return dev->txok_napi ? dev->irq_mask & ~B43_IRQ_TX_OK : dev->irq_mask;
++}
++
+ static void b43_do_beacon_update_trigger_work(struct b43_wldev *dev)
+ {
+ 	u32 old_irq_mask = dev->irq_mask;
+@@ -1804,7 +1884,7 @@
+ 		/* The handler updated the IRQ mask. */
+ 		B43_WARN_ON(!dev->irq_mask);
+ 		if (b43_read32(dev, B43_MMIO_GEN_IRQ_MASK)) {
+-			b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++			b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
+ 		} else {
+ 			/* Device interrupts are currently disabled. That means
+ 			 * we just ran the hardirq handler and scheduled the
+@@ -1821,7 +1901,7 @@
+ 					 beacon_update_trigger);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (likely(dev && (b43_status(dev) >= B43_STAT_INITIALIZED))) {
+ 		if (b43_bus_host_is_sdio(dev->dev)) {
+@@ -1835,7 +1915,7 @@
+ 			spin_unlock_irq(&wl->hardirq_lock);
+ 		}
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Asynchronously update the packet templates in template RAM. */
+@@ -1981,6 +2061,9 @@
+ 			B43_DEBUGIRQ_REASON_REG, B43_DEBUGIRQ_ACK);
+ }
+ 
++static void b43_tx_drain(struct b43_wl *wl, struct b43_wldev *dev);
++static void b43_tx_busy_update(struct b43_wl *wl, struct b43_wldev *dev);
++
+ static void b43_do_interrupt_thread(struct b43_wldev *dev)
+ {
+ 	u32 reason;
+@@ -2063,9 +2146,23 @@
+ 
+ 	if (reason & B43_IRQ_TX_OK)
+ 		handle_irq_transmit_status(dev);
++	/* Feed the rings from here while frames are in flight: waking
++	 * tx_work for every frame cost a wakeup and two context switches
++	 * per frame, the router's CPU limit on TX */
++	if (dev->wl->tx_drain && !b43_using_pio_transfers(dev)) {
++		dev->wl->tx_drain = false;
++		b43_tx_busy_update(dev->wl, dev);
++		b43_tx_drain(dev->wl, dev);
++	}
+ 
+ 	/* Re-enable interrupts on the device by restoring the current interrupt mask. */
+-	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	if (b43_bus_host_is_sdio(dev->dev)) {
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	} else {
++		spin_lock_irq(&dev->wl->hardirq_lock);
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
++		spin_unlock_irq(&dev->wl->hardirq_lock);
++	}
+ 
+ #if B43_DEBUG
+ 	if (b43_debug(dev, B43_DBG_VERBOSESTATS)) {
+@@ -2083,10 +2180,10 @@
+ {
+ 	struct b43_wldev *dev = dev_id;
+ 
+-	mutex_lock(&dev->wl->mutex);
++	b43_lock(dev->wl);
+ 	b43_do_interrupt_thread(dev);
+ 	mmiowb();
+-	mutex_unlock(&dev->wl->mutex);
++	b43_unlock(dev->wl);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -2131,6 +2228,36 @@
+ 	b43_write32(dev, B43_MMIO_DMA5_REASON, dev->dma_reason[5]);
+ */
+ 
++	/* RX goes to the NAPI poll: mask the RX DMA interrupt until the poll
++	 * has emptied the ring; wake the thread only for anything else */
++	if (dev->wl->rx_napi &&
++	    (dev->dma_reason[0] & (B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW))) {
++		if (dev->dma_reason[0] & B43_DMAIRQ_RDESC_UFLOW)
++			dev->rx_uflow = true;
++		dev->dma_reason[0] &= ~(B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW);
++		b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, B43_DMA0_IRQ_MASK_DEF &
++			    ~(B43_DMAIRQ_RX_DONE | B43_DMAIRQ_RDESC_UFLOW));
++		napi_schedule(&dev->wl->napi);
++		if (!(reason & ~B43_IRQ_DMA) && !dev->dma_reason[0] &&
++		    !dev->dma_reason[1] && !dev->dma_reason[2] &&
++		    !dev->dma_reason[3] && !dev->dma_reason[4])
++			return IRQ_HANDLED;
++	}
++
++	/* TX statuses alone go to the NAPI poll too: a thread wakeup (two
++	 * context switches) per status interrupt cost ~6% of the CPU at
++	 * 20 Mbit/s. TX_OK stays masked until the poll has read the FIFO. */
++	if (dev->wl->rx_napi && (reason & B43_IRQ_TX_OK) &&
++	    !(reason & ~(B43_IRQ_TX_OK | B43_IRQ_DMA)) && !dev->dma_reason[0] &&
++	    !dev->dma_reason[1] && !dev->dma_reason[2] &&
++	    !dev->dma_reason[3] && !dev->dma_reason[4]) {
++		dev->txok_napi = true;
++		dev->txok_again = true;
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, b43_irq_mask_now(dev));
++		napi_schedule(&dev->wl->napi);
++		return IRQ_HANDLED;
++	}
++
+ 	/* Disable IRQs on the device. The IRQ thread handler will re-enable them. */
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, 0);
+ 	/* Save the reason bitmasks for the IRQ thread handler. */
+@@ -2139,6 +2266,129 @@
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++/* Read the TX status FIFO and feed the rings. Under b43_lock() or, from the
++ * NAPI poll, wl->tx_lock with no b43_lock() holder. */
++static void b43_tx_statuses(struct b43_wldev *dev)
++{
++	unsigned long flags;
++
++	/* A TX_OK the hard IRQ handler takes from here on (it acks the
++	 * reason) is for statuses this read may miss: see b43_txok_unmask() */
++	spin_lock_irqsave(&dev->wl->hardirq_lock, flags);
++	dev->txok_again = false;
++	spin_unlock_irqrestore(&dev->wl->hardirq_lock, flags);
++	handle_irq_transmit_status(dev);
++	if (dev->wl->tx_drain && !b43_using_pio_transfers(dev)) {
++		dev->wl->tx_drain = false;
++		b43_tx_busy_update(dev->wl, dev);
++		b43_tx_drain(dev->wl, dev);
++	}
++}
++
++/* The TX statuses are read: let their interrupt through again (a status
++ * that came after the FIFO read latched the reason and raises it). Unless
++ * the hard IRQ handler took a TX_OK meanwhile: it acked the reason, so
++ * nothing raises that status again; keep the poll on the statuses. */
++static void b43_txok_unmask(struct b43_wldev *dev)
++{
++	unsigned long flags;
++	bool again;
++
++	spin_lock_irqsave(&dev->wl->hardirq_lock, flags);
++	again = dev->txok_again;
++	if (again) {
++		dev->txok_napi = true;
++		spin_unlock_irqrestore(&dev->wl->hardirq_lock, flags);
++		napi_schedule(&dev->wl->napi);
++		return;
++	}
++	dev->txok_napi = false;
++	/* A zero mask: the interrupt thread runs (it restores the mask)
++	 * or the core stopped */
++	if (b43_status(dev) >= B43_STAT_STARTED &&
++	    b43_read32(dev, B43_MMIO_GEN_IRQ_MASK))
++		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	mmiowb();
++	spin_unlock_irqrestore(&dev->wl->hardirq_lock, flags);
++}
++
++static void b43_napi_txstatus(struct b43_wl *wl, struct b43_wldev *dev)
++{
++	spin_lock(&wl->tx_lock);
++	if (wl->tx_block) {
++		/* A b43_lock() holder: b43_unlock() takes them */
++		wl->tx_deferred = true;
++		spin_unlock(&wl->tx_lock);
++		return;
++	}
++	b43_tx_statuses(dev);
++	spin_unlock(&wl->tx_lock);
++	b43_txok_unmask(dev);
++}
++
++void b43_lock(struct b43_wl *wl)
++{
++	mutex_lock(&wl->mutex);
++	/* waits for a poll that is handling TX statuses */
++	spin_lock_bh(&wl->tx_lock);
++	wl->tx_block++;
++	spin_unlock_bh(&wl->tx_lock);
++}
++
++void b43_unlock(struct b43_wl *wl)
++{
++	struct b43_wldev *dev = wl->current_dev;
++	bool run;
++
++	spin_lock_bh(&wl->tx_lock);
++	run = !--wl->tx_block && wl->tx_deferred;
++	if (run) {
++		wl->tx_deferred = false;
++		if (dev && b43_status(dev) >= B43_STAT_STARTED)
++			b43_tx_statuses(dev);
++	}
++	spin_unlock_bh(&wl->tx_lock);
++	if (run && dev)
++		b43_txok_unmask(dev);
++	mutex_unlock(&wl->mutex);
++}
++
++/* NAPI poll: RX and TX statuses in softirq. */
++static int b43_napi_poll(struct napi_struct *napi, int budget)
++{
++	struct b43_wl *wl = container_of(napi, struct b43_wl, napi);
++	struct b43_wldev *dev = wl->current_dev;
++	struct sk_buff *skb;
++	unsigned long flags;
++	int done;
++
++	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
++		napi_complete(napi);
++		return 0;
++	}
++	if (unlikely(dev->rx_uflow)) {
++		dev->rx_uflow = false;
++		if (B43_DEBUG)
++			b43warn(wl, "RX descriptor underrun\n");
++		b43_dma_handle_rx_overflow(dev->dma.rx_ring);
++	}
++	if (READ_ONCE(dev->txok_napi))
++		b43_napi_txstatus(wl, dev);
++	done = b43_dma_rx_budget(dev->dma.rx_ring, budget);
++	while ((skb = __skb_dequeue(&wl->rx_batch)))
++		ieee80211_rx(wl->hw, skb);
++	if (done < budget && napi_complete_done(napi, done)) {
++		/* frames that came after the ring check latch the reason
++		 * register and raise the interrupt again when unmasked */
++		spin_lock_irqsave(&wl->hardirq_lock, flags);
++		if (b43_status(dev) >= B43_STAT_STARTED)
++			b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK,
++				    B43_DMA0_IRQ_MASK_DEF);
++		spin_unlock_irqrestore(&wl->hardirq_lock, flags);
++	}
++	return done;
++}
++
+ /* Interrupt handler top-half. This runs with interrupts disabled. */
+ static irqreturn_t b43_interrupt_handler(int irq, void *dev_id)
+ {
+@@ -2162,13 +2412,13 @@
+ 	struct b43_wl *wl = dev->wl;
+ 	irqreturn_t ret;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	ret = b43_do_interrupt(dev);
+ 	if (ret == IRQ_WAKE_THREAD)
+ 		b43_do_interrupt_thread(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ void b43_do_release_fw(struct b43_firmware_file *fw)
+@@ -3273,6 +3523,92 @@
+ /* Initialize the chip
+  * http://bcm-specs.sipsolutions.net/ChipInit
+  */
++static void b43_txfifo_write(struct b43_wldev *dev, const u16 def[6][2],
++			     const u16 sizes[4])
++{
++	int i;
++
++	for (i = 0; i < 6; i++) {
++		u16 cmd = 0x8000 | (i << 8);	/* reset, select FIFO i */
++
++		b43_write16(dev, B43_MMIO_XMTFIFOCMD, cmd);
++		b43_write16(dev, B43_MMIO_XMTFIFODEF, def[i][0]);
++		b43_write16(dev, B43_MMIO_XMTFIFODEF1, def[i][1]);
++		b43_write16(dev, B43_MMIO_XMTFIFOCMD, cmd);
++	}
++	for (i = 0; i < 4; i++)
++		b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_FIFOSIZE0 + 2 * i,
++				sizes[i]);
++}
++
++static bool b43_txfifo_check(struct b43_wldev *dev, const u16 def[6][2],
++			     const u16 sizes[4])
++{
++	bool ok = true;
++	int i;
++
++	for (i = 0; i < 6; i++) {
++		b43_write16(dev, B43_MMIO_XMTFIFOCMD, i << 8);
++		ok &= b43_read16(dev, B43_MMIO_XMTFIFODEF) == def[i][0];
++		ok &= b43_read16(dev, B43_MMIO_XMTFIFODEF1) == def[i][1];
++	}
++	for (i = 0; i < 4; i++)
++		ok &= b43_shm_read16(dev, B43_SHM_SHARED,
++				     B43_SHM_SH_FIFOSIZE0 + 2 * i) == sizes[i];
++	return ok;
++}
++
++/*
++ * The TX FIFOs of an 802.11n N-PHY core in 256-byte blocks from block 6,
++ * BK/BE/VI/VO/BCMC/ATIM, as brcmsmac sizes them on core rev 28 (BCM5357):
++ * the initvals of microcode 666 give BE 14 blocks, less than an A-MPDU of a
++ * few frames, which then underflows (PHY TX errors). The microcode reads the
++ * sizes from shared memory as wl and brcmsmac write them (M_FIFOSIZE0..3):
++ * 0x98 BE, 0x9A VI, 0x9C VO << 8 | BK, 0x9E ATIM << 8 | BCMC; it takes the
++ * BE and VI words whole and shifts them left by 8 into bytes, so a packed
++ * BE/BK pair there reads as a 2304-byte BE FIFO. Before the DMA rings and
++ * with the MAC disabled.
++ */
++static const u8 b43_txfifo_blocks_nphy[6] = { 9, 58, 22, 14, 14, 5 };
++
++static void b43_txfifo_init_nphy(struct b43_wldev *dev)
++{
++	const u8 *b = b43_txfifo_blocks_nphy;
++	u16 def[6][2], old_def[6][2], sizes[4], old_sizes[4];
++	u16 sel = b43_read16(dev, B43_MMIO_XMTFIFOCMD);
++	u16 start = 6, end;
++	int i;
++
++	if (dev->dev->core_rev != 28 ||
++	    (b43_read32(dev, B43_MMIO_MACCTL) & B43_MACCTL_ENABLED))
++		return;
++	for (i = 0; i < 6; i++) {
++		end = start + b43_txfifo_blocks_nphy[i] - 1;
++		def[i][0] = (end & 0xff) << 8 | (start & 0xff);
++		def[i][1] = ((end >> 8) & 1) << 8 | ((start >> 8) & 1);
++		start = end + 1;
++	}
++	sizes[0] = b[1];		/* BE */
++	sizes[1] = b[2];		/* VI */
++	sizes[2] = b[3] << 8 | b[0];	/* VO, BK */
++	sizes[3] = b[5] << 8 | b[4];	/* ATIM, BCMC */
++	for (i = 0; i < 6; i++) {
++		b43_write16(dev, B43_MMIO_XMTFIFOCMD, i << 8);
++		old_def[i][0] = b43_read16(dev, B43_MMIO_XMTFIFODEF);
++		old_def[i][1] = b43_read16(dev, B43_MMIO_XMTFIFODEF1);
++	}
++	for (i = 0; i < 4; i++)
++		old_sizes[i] = b43_shm_read16(dev, B43_SHM_SHARED,
++					      B43_SHM_SH_FIFOSIZE0 + 2 * i);
++
++	b43_txfifo_write(dev, def, sizes);
++	if (!b43_txfifo_check(dev, def, sizes)) {
++		b43warn(dev->wl, "TX FIFO resize failed, keeping the old sizes\n");
++		b43_txfifo_write(dev, old_def, old_sizes);
++	}
++	b43_write16(dev, B43_MMIO_XMTFIFOCMD, sel);
++}
++
+ static int b43_chip_init(struct b43_wldev *dev)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+@@ -3302,6 +3638,9 @@
+ 	err = b43_upload_initvals_band(dev);
+ 	if (err)
+ 		goto err_gpio_clean;
++	/* A-MPDUs need more of the TX FIFO RAM than these initvals give */
++	if (dev->phy.nphy_ht)
++		b43_txfifo_init_nphy(dev);
+ 
+ 	/* Turn the Analog on and initialize the PHY. */
+ 	phy->ops->switch_analog(dev, 1);
+@@ -3333,6 +3672,10 @@
+ 	/* Probe Response Timeout value */
+ 	/* FIXME: Default to 0, has to be set by ioctl probably... :-/ */
+ 	b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_PRMAXTIME, 0);
++	if (dev->phy.nphy_ht) {
++		b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_MIMO_MAXSYM, 0xFFFF);
++		b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_WATCHDOG_8TU, 10);
++	}
+ 
+ 	/* Initially set the wireless operation mode. */
+ 	b43_adjust_opmode(dev);
+@@ -3347,7 +3690,7 @@
+ 		b43_write32(dev, 0x018C, 0x02000000);
+ 	}
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_REASON, 0x00004000);
+-	b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, 0x0001FC00);
++	b43_write32(dev, B43_MMIO_DMA0_IRQ_MASK, B43_DMA0_IRQ_MASK_DEF);
+ 	b43_write32(dev, B43_MMIO_DMA1_IRQ_MASK, 0x0000DC00);
+ 	b43_write32(dev, B43_MMIO_DMA2_IRQ_MASK, 0x0000DC00);
+ 	b43_write32(dev, B43_MMIO_DMA3_IRQ_MASK, 0x0001DC00);
+@@ -3398,6 +3741,73 @@
+ 	b43_calculate_link_quality(dev);
+ }
+ 
++/* TX hang watchdog. At 40 MHz the core can stop transmitting for good (no
++ * beacons, no TX status, RX still working) without a microcode panic. If
++ * frames sit on the DMA rings and no TX status arrived for ~4 s,
++ * log the MAC state and restart the controller. 0 = off. */
++static int modparam_txhang_wd = 1;
++module_param_named(txhang_wd, modparam_txhang_wd, int, 0644);
++MODULE_PARM_DESC(txhang_wd, "Restart the controller when TX is stuck for ~4 s (default 1)");
++
++#define B43_TXHANG_PERIOD	(2 * HZ)
++#define B43_TXHANG_CHECKS	2	/* quiet checks in a row before a restart */
++
++/* Called every B43_TXHANG_PERIOD. True if it restarted the controller. */
++static bool b43_txhang_check(struct b43_wldev *dev)
++{
++	/* TX pending with no TX status since the last check; or the MAC
++	 * left suspended outside any b43_mac_suspend()/enable() pair (we
++	 * hold wl->mutex, which every such pair holds throughout), which
++	 * stops RX too, so that no TX ever gets pending */
++	bool stuck = (dev->txstat_seen == dev->txstat_last &&
++		      !b43_using_pio_transfers(dev) && !b43_dma_tx_idle(dev)) ||
++		     dev->mac_suspended > 0;
++
++	dev->txstat_last = dev->txstat_seen;
++	if (stuck && !dev->txhang_quiet && !dev->mac_suspended) {
++		/* First quiet check: a status left in the FIFO with no TX
++		 * status interrupt to come. Read the FIFO; restart only if
++		 * TX is still stuck at the next check. */
++		unsigned int seen = dev->txstat_seen;
++
++		b43_tx_statuses(dev);
++		if (dev->txstat_seen != seen) {
++			b43warn(dev->wl, "TX status kick: %u statuses read\n",
++				dev->txstat_seen - seen);
++			dev->txstat_last = dev->txstat_seen;
++			return false;
++		}
++	}
++	dev->txhang_quiet = stuck ? dev->txhang_quiet + 1 : 0;
++	if (dev->txhang_quiet < B43_TXHANG_CHECKS || !modparam_txhang_wd)
++		return false;
++	dev->txhang_quiet = 0;
++	dev->txhang_restarts++;
++	b43err(dev->wl, "TX hang #%u: macctl %08x irq %08x/%08x psmdebug %08x phydebug %08x chnstatus %08x ifsstat %04x ifsmedbusy %04x ucodestat %04x\n",
++	       dev->txhang_restarts, b43_read32(dev, B43_MMIO_MACCTL),
++	       b43_read32(dev, B43_MMIO_GEN_IRQ_REASON),
++	       b43_read32(dev, B43_MMIO_GEN_IRQ_MASK),
++	       b43_read32(dev, 0x154), b43_read32(dev, 0x158),
++	       b43_read32(dev, 0x150), b43_read16(dev, B43_MMIO_IFSSTAT),
++	       b43_read16(dev, B43_MMIO_IFSMEDBUSYCTL),
++	       b43_shm_read16(dev, B43_SHM_SHARED, B43_SHM_SH_UCODESTAT));
++	b43_controller_restart(dev, "TX hang");
++	return true;
++}
++
++static void b43_txhang_work_handler(struct work_struct *work)
++{
++	struct b43_wldev *dev = container_of(work, struct b43_wldev,
++					     txhang_work.work);
++	struct b43_wl *wl = dev->wl;
++
++	b43_lock(wl);
++	if (b43_status(dev) == B43_STAT_STARTED && !b43_txhang_check(dev))
++		ieee80211_queue_delayed_work(wl->hw, &dev->txhang_work,
++					     B43_TXHANG_PERIOD);
++	b43_unlock(wl);
++}
++
+ static void b43_periodic_every15sec(struct b43_wldev *dev)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+@@ -3455,6 +3865,21 @@
+ 	if (state % 2 == 0)
+ 		b43_periodic_every30sec(dev);
+ 	b43_periodic_every15sec(dev);
++
++	/* Safety net for the TX feeding from the TX status path: frames
++	 * left queued with nothing on the rings */
++	if (!b43_using_pio_transfers(dev) && b43_dma_tx_idle(dev)) {
++		int q;
++
++		for (q = 0; q < B43_QOS_QUEUE_NUM; q++) {
++			if (skb_queue_len(&dev->wl->tx_queue[q])) {
++				b43dbg(dev->wl, "TX queue %d stalled, kicking\n", q);
++				dev->wl->tx_busy = false;
++				ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
++				break;
++			}
++		}
++	}
+ }
+ 
+ /* Periodic work locking policy:
+@@ -3469,7 +3894,7 @@
+ 	struct b43_wl *wl = dev->wl;
+ 	unsigned long delay;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	if (unlikely(b43_status(dev) != B43_STAT_STARTED))
+ 		goto out;
+@@ -3486,7 +3911,7 @@
+ 		delay = round_jiffies_relative(HZ * 15);
+ 	ieee80211_queue_delayed_work(wl->hw, &dev->periodic_work, delay);
+ out:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_periodic_tasks_setup(struct b43_wldev *dev)
+@@ -3496,6 +3921,12 @@
+ 	dev->periodic_state = 0;
+ 	INIT_DELAYED_WORK(work, b43_periodic_work_handler);
+ 	ieee80211_queue_delayed_work(dev->wl->hw, work, 0);
++
++	dev->txhang_quiet = 0;
++	dev->txstat_last = dev->txstat_seen;
++	INIT_DELAYED_WORK(&dev->txhang_work, b43_txhang_work_handler);
++	ieee80211_queue_delayed_work(dev->wl->hw, &dev->txhang_work,
++				     B43_TXHANG_PERIOD);
+ }
+ 
+ /* Check if communication with the device works correctly. */
+@@ -3575,13 +4006,13 @@
+ 	struct b43_wldev *dev;
+ 	int count = -ENODEV;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (likely(dev && b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		*data = b43_read16(dev, B43_MMIO_RNG);
+ 		count = sizeof(u16);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return count;
+ }
+@@ -3617,24 +4048,38 @@
+ 	return err;
+ }
+ 
+-static void b43_tx_work(struct work_struct *work)
++/* Whether TX status will come for frames on the rings; b43_op_tx() wakes
++ * tx_work only without. Pairs with the barrier there: tx_busy is written
++ * before the queues are looked at again. */
++static void b43_tx_busy_update(struct b43_wl *wl, struct b43_wldev *dev)
++{
++	WRITE_ONCE(wl->tx_busy, !b43_using_pio_transfers(dev) &&
++				!b43_dma_tx_idle(dev));
++	smp_mb();
++}
++
++/* Hand queued frames to the rings, under wl->mutex */
++static void b43_tx_drain(struct b43_wl *wl, struct b43_wldev *dev)
+ {
+-	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
+-	struct b43_wldev *dev;
+ 	struct sk_buff *skb;
+ 	int queue_num;
+ 	int err = 0;
+ 
+-	mutex_lock(&wl->mutex);
+-	dev = wl->current_dev;
+-	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
+-		mutex_unlock(&wl->mutex);
+-		return;
+-	}
+-
+ 	for (queue_num = 0; queue_num < B43_QOS_QUEUE_NUM; queue_num++) {
++		err = 0;
+ 		while (skb_queue_len(&wl->tx_queue[queue_num])) {
++			/* The frames of a TX block ack session go in A-MPDUs */
++			err = b43_ampdu_tx(dev, &wl->tx_queue[queue_num],
++					   queue_num);
++			if (err == -ENOSPC)
++				break;
++			if (err) {
++				err = 0;
++				continue;
++			}
+ 			skb = skb_dequeue(&wl->tx_queue[queue_num]);
++			if (!skb)
++				break;
+ 			if (b43_using_pio_transfers(dev))
+ 				err = b43_pio_tx(dev, skb);
+ 			else
+@@ -3652,12 +4097,34 @@
+ 
+ 		if (!err)
+ 			wl->tx_queue_stopped[queue_num] = 0;
++		/* b43_op_tx() stopped mac80211's queue at B43_TXQ_MAX */
++		if (wl->tx_queue_full[queue_num] &&
++		    skb_queue_len(&wl->tx_queue[queue_num]) < B43_TXQ_MAX / 2) {
++			wl->tx_queue_full[queue_num] = false;
++			ieee80211_wake_queue(wl->hw, queue_num);
++		}
++	}
++	b43_tx_busy_update(wl, dev);
++}
++
++static void b43_tx_work(struct work_struct *work)
++{
++	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
++	struct b43_wldev *dev;
++
++	b43_lock(wl);
++	dev = wl->current_dev;
++	if (unlikely(!dev || b43_status(dev) < B43_STAT_STARTED)) {
++		WRITE_ONCE(wl->tx_busy, false);
++		b43_unlock(wl);
++		return;
+ 	}
++	b43_tx_drain(wl, dev);
+ 
+ #if B43_DEBUG
+ 	dev->tx_count++;
+ #endif
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_op_tx(struct ieee80211_hw *hw,
+@@ -3673,9 +4140,21 @@
+ 	}
+ 	B43_WARN_ON(skb_shinfo(skb)->nr_frags);
+ 
++	if (control)
++		b43_ampdu_classify(control->sta, skb);
+ 	skb_queue_tail(&wl->tx_queue[skb->queue_mapping], skb);
++	/* Frames wait here while the ring holds B43_AMPDU_TX_MAX_PENDING
++	 * A-MPDUs; bound them */
++	if (skb_queue_len(&wl->tx_queue[skb->queue_mapping]) >= B43_TXQ_MAX) {
++		wl->tx_queue_full[skb->queue_mapping] = true;
++		ieee80211_stop_queue(wl->hw, skb->queue_mapping);
++	}
+ 	if (!wl->tx_queue_stopped[skb->queue_mapping]) {
+-		ieee80211_queue_work(wl->hw, &wl->tx_work);
++		/* With frames in flight, their TX status feeds the rings
++		 * (b43_tx_busy_update() pairs with this barrier) */
++		smp_mb();
++		if (!READ_ONCE(wl->tx_busy))
++			ieee80211_queue_work(wl->hw, &wl->tx_work);
+ 	} else {
+ 		ieee80211_stop_queue(wl->hw, skb->queue_mapping);
+ 	}
+@@ -3838,7 +4317,7 @@
+ 	BUILD_BUG_ON(ARRAY_SIZE(b43_qos_shm_offsets) !=
+ 		     ARRAY_SIZE(wl->qos_params));
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (unlikely(!dev || (b43_status(dev) < B43_STAT_INITIALIZED)))
+ 		goto out_unlock;
+@@ -3851,7 +4330,7 @@
+ 	err = 0;
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -3861,9 +4340,9 @@
+ {
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	memcpy(stats, &wl->ieee_stats, sizeof(*stats));
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return 0;
+ }
+@@ -3874,7 +4353,7 @@
+ 	struct b43_wldev *dev;
+ 	u64 tsf;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED))
+@@ -3882,7 +4361,7 @@
+ 	else
+ 		tsf = 0;
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return tsf;
+ }
+@@ -3893,13 +4372,13 @@
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED))
+ 		b43_tsf_write(dev, tsf);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static const char *band_to_string(enum nl80211_band band)
+@@ -3988,6 +4467,63 @@
+ 	return 0;
+ }
+ 
++/* IFS control 1: wl adds energy-detect CCA (brcmsmac IFS_CTL1_EDCRS,
++ * _EDCRS_20L, _EDCRS_40) on a 40 MHz channel (register dump, rev 17) */
++#define B43_MMIO_IFSCTL1		0x69e
++#define  B43_IFSCTL1_EDCRS_ALL		0x0038
++/* Host flags 1 bit 2: set by wl on a 40 MHz channel (0x0104 vs 0x0100 at
++ * 20 MHz, register dump; b43's name for it, RXPULLW, is the G-PHY's) */
++#define B43_HF_NPHY40		B43_HF_RXPULLW
++static void b43_ifsctl1_update(struct b43_wldev *dev)
++{
++	u64 hf;
++
++	if (!dev->phy.nphy_ht)
++		return;
++	b43_maskset16(dev, B43_MMIO_IFSCTL1, ~B43_IFSCTL1_EDCRS_ALL,
++		      b43_is_40mhz(dev) ? B43_IFSCTL1_EDCRS_ALL : 0);
++	hf = b43_hf_read(dev);
++	if (b43_is_40mhz(dev))
++		hf |= B43_HF_NPHY40;
++	else
++		hf &= ~B43_HF_NPHY40;
++	b43_hf_write(dev, hf);
++}
++
++/*
++ * 20 <-> 40 MHz: the PHY clock follows the core's bandwidth bits, so as
++ * brcmsmac's brcms_b_bw_set(): PHY reset with the new clock, then a full
++ * PHY init (which tunes to the channel and calibrates).
++ */
++static int b43_switch_bandwidth(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	bool bw40 = b43_is_40mhz(dev);
++	u32 tmp;
++	int err;
++
++	if (bw40 == phy->bw40)
++		return 0;
++	if (dev->dev->bus_type != B43_BUS_BCMA)
++		return -EOPNOTSUPP;
++
++	b43dbg(dev->wl, "Switching to %u MHz\n", bw40 ? 40 : 20);
++	b43_phy_exit(dev);
++	phy->bw40 = bw40;
++	b43_phy_put_into_reset(dev);
++#ifdef CPTCFG_B43_BCMA
++	tmp = bcma_aread32(dev->dev->bdev, BCMA_IOCTL);
++	tmp &= ~B43_BCMA_IOCTL_PHY_BW;
++	tmp |= bw40 ? B43_BCMA_IOCTL_PHY_BW_40MHZ :
++		      B43_BCMA_IOCTL_PHY_BW_20MHZ;
++	bcma_awrite32(dev->dev->bdev, BCMA_IOCTL, tmp);
++#endif
++	b43_phy_take_out_of_reset(dev);
++	err = b43_phy_init(dev);
++	b43_ifsctl1_update(dev);
++	return err;
++}
++
+ static void b43_set_beacon_listen_interval(struct b43_wldev *dev, u16 interval)
+ {
+ 	interval = min_t(u16, interval, (u16)0xFF);
+@@ -4018,7 +4554,7 @@
+ 	struct ieee80211_conf *conf = &hw->conf;
+ 	int err = 0;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	b43_mac_suspend(dev);
+ 
+ 	if (changed & IEEE80211_CONF_CHANGE_LISTEN_INTERVAL)
+@@ -4032,6 +4568,9 @@
+ 		err = b43_switch_band(dev, conf->chandef.chan);
+ 		if (err)
+ 			goto out_mac_enable;
++		err = b43_switch_bandwidth(dev);
++		if (err)
++			goto out_mac_enable;
+ 
+ 		/* Switch to the requested channel.
+ 		 * The firmware takes care of races with the TX handler.
+@@ -4079,7 +4618,7 @@
+ 
+ out_mac_enable:
+ 	b43_mac_enable(dev);
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -4137,7 +4676,7 @@
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	dev = wl->current_dev;
+ 	if (!dev || b43_status(dev) < B43_STAT_STARTED)
+@@ -4185,7 +4724,7 @@
+ 
+ 	b43_mac_enable(dev);
+ out_unlock_mutex:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4216,7 +4755,7 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	dev = wl->current_dev;
+ 	err = -ENODEV;
+@@ -4230,7 +4769,7 @@
+ 		goto out_unlock;
+ 	}
+ 
+-	err = -EINVAL;
++	err = -EOPNOTSUPP;	/* e.g. BIP (802.11w): mac80211 does it in software */
+ 	switch (key->cipher) {
+ 	case WLAN_CIPHER_SUITE_WEP40:
+ 		algorithm = B43_SEC_ALGO_WEP40;
+@@ -4245,9 +4784,9 @@
+ 		algorithm = B43_SEC_ALGO_AES;
+ 		break;
+ 	default:
+-		B43_WARN_ON(1);
+ 		goto out_unlock;
+ 	}
++	err = -EINVAL;
+ 	index = (u8) (key->keyidx);
+ 	if (index > 3)
+ 		goto out_unlock;
+@@ -4287,6 +4826,10 @@
+ 				     b43_hf_read(dev) & ~B43_HF_USEDEFKEYS);
+ 		}
+ 		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
++		/* The microcode encrypts data frames only: let mac80211
++		 * encrypt robust management frames (802.11w) */
++		if (algorithm == B43_SEC_ALGO_AES)
++			key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
+ 		if (algorithm == B43_SEC_ALGO_TKIP)
+ 			key->flags |= IEEE80211_KEY_FLAG_GENERATE_MMIC;
+ 		break;
+@@ -4308,7 +4851,7 @@
+ 		       sta ? sta->addr : bcast_addr);
+ 		b43_dump_keymemory(dev);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	return err;
+ }
+@@ -4320,7 +4863,7 @@
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev) {
+ 		*fflags = 0;
+@@ -4347,7 +4890,7 @@
+ 		b43_adjust_opmode(dev);
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ /* Locking: wl->mutex
+@@ -4368,11 +4911,12 @@
+ 		return dev;
+ 
+ 	/* Cancel work. Unlock to avoid deadlocks. */
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 	cancel_delayed_work_sync(&dev->periodic_work);
++	cancel_delayed_work_sync(&dev->txhang_work);
+ 	cancel_work_sync(&wl->tx_work);
+ 	b43_leds_stop(dev);
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev || b43_status(dev) < B43_STAT_STARTED) {
+ 		/* Whoops, aliens ate up the device while we were unlocked. */
+@@ -4393,12 +4937,17 @@
+ 	}
+ 	/* Synchronize and free the interrupt handlers. Unlock to avoid deadlocks. */
+ 	orig_dev = dev;
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 	if (b43_bus_host_is_sdio(dev->dev))
+ 		b43_sdio_free_irq(dev);
+ 	else
+ 		free_irq(dev->dev->irq, dev);
+-	mutex_lock(&wl->mutex);
++	/* No new polls (IRQ gone); wait for a running one */
++	if (wl->rx_napi) {
++		napi_disable(&wl->napi);
++		wl->rx_napi = false;
++	}
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (!dev)
+ 		return dev;
+@@ -4442,17 +4991,28 @@
+ 			goto out;
+ 		}
+ 	} else {
++		dev->wl->rx_napi = !b43_using_pio_transfers(dev);
++		dev->rx_uflow = false;
++		dev->txok_napi = false;
++		dev->wl->tx_deferred = false;
++		if (dev->wl->rx_napi)
++			napi_enable(&dev->wl->napi);
+ 		err = request_threaded_irq(dev->dev->irq, b43_interrupt_handler,
+ 					   b43_interrupt_thread_handler,
+ 					   IRQF_SHARED, KBUILD_MODNAME, dev);
+ 		if (err) {
+ 			b43err(dev->wl, "Cannot request IRQ-%d\n",
+ 			       dev->dev->irq);
++			if (dev->wl->rx_napi)
++				napi_disable(&dev->wl->napi);
++			dev->wl->rx_napi = false;
+ 			goto out;
+ 		}
+ 	}
+ 
+-	/* We are ready to run. */
++	/* We are ready to run. Rings are empty: TX starts from tx_work */
++	dev->wl->tx_busy = false;
++	dev->wl->tx_drain = false;
+ 	ieee80211_wake_queues(dev->wl->hw);
+ 	b43_set_status(dev, B43_STAT_STARTED);
+ 
+@@ -4636,8 +5196,11 @@
+ 		    radio_id != 0x2057)
+ 			unsupported = 1;
+ 		if (radio_id == 0x2057 &&
+-		    !(radio_rev == 9 || radio_rev == 14))
++		    !(radio_rev == 9 || radio_rev == 13 || radio_rev == 14))
+ 			unsupported = 1;
++		if (radio_id == 0x2057 && radio_rev == 13)
++			b43warn(dev->wl, "Radio 2057 rev 13 (BCM5357/53572): "
++				"experimental support\n");
+ 		break;
+ 	case B43_PHYTYPE_LP:
+ 		if (radio_id != 0x2062 && radio_id != 0x2063)
+@@ -5005,7 +5568,7 @@
+ 	    vif->type != NL80211_IFTYPE_ADHOC)
+ 		return -EOPNOTSUPP;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (wl->operating)
+ 		goto out_mutex_unlock;
+ 
+@@ -5024,7 +5587,7 @@
+ 
+ 	err = 0;
+  out_mutex_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	if (err == 0)
+ 		b43_op_bss_info_changed(hw, vif, &vif->bss_conf, ~0);
+@@ -5040,7 +5603,7 @@
+ 
+ 	b43dbg(wl, "Removing Interface type %d\n", vif->type);
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	B43_WARN_ON(!wl->operating);
+ 	B43_WARN_ON(wl->vif != vif);
+@@ -5052,7 +5615,7 @@
+ 	eth_zero_addr(wl->mac_addr);
+ 	b43_upload_card_macaddress(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_start(struct ieee80211_hw *hw)
+@@ -5075,7 +5638,7 @@
+ 	wl->beacon_templates_virgin = true;
+ 	wl->radio_enabled = true;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	if (b43_status(dev) < B43_STAT_INITIALIZED) {
+ 		err = b43_wireless_core_init(dev);
+@@ -5097,7 +5660,7 @@
+ 	wiphy_rfkill_start_polling(hw->wiphy);
+ 
+  out_mutex_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	/*
+ 	 * Configuration may have been overwritten during initialization.
+@@ -5121,7 +5684,7 @@
+ 	if (!dev)
+ 		goto out;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (b43_status(dev) >= B43_STAT_STARTED) {
+ 		dev = b43_wireless_core_stop(dev);
+ 		if (!dev)
+@@ -5131,9 +5694,10 @@
+ 	wl->radio_enabled = false;
+ 
+ out_unlock:
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ out:
+ 	cancel_work_sync(&(wl->txpower_adjust_work));
++	cancel_work_sync(&(wl->txpower_check_work));
+ }
+ 
+ static int b43_op_beacon_set_tim(struct ieee80211_hw *hw,
+@@ -5163,13 +5727,13 @@
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		/* Disable CFP update during scan on other channels. */
+ 		b43_hf_write(dev, b43_hf_read(dev) | B43_HF_SKCFPUP);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static void b43_op_sw_scan_complete_notifier(struct ieee80211_hw *hw,
+@@ -5178,13 +5742,13 @@
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 	if (dev && (b43_status(dev) >= B43_STAT_INITIALIZED)) {
+ 		/* Re-enable CFP update. */
+ 		b43_hf_write(dev, b43_hf_read(dev) & ~B43_HF_SKCFPUP);
+ 	}
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+ 
+ static int b43_op_get_survey(struct ieee80211_hw *hw, int idx,
+@@ -5267,6 +5831,7 @@
+ 	.get_survey		= b43_op_get_survey,
+ 	.rfkill_poll		= b43_rfkill_poll,
+ 	.set_antenna		= b43_op_set_antenna,
++	.ampdu_action		= b43_ampdu_action,
+ 	.get_antenna		= b43_op_get_antenna,
+ };
+ 
+@@ -5281,7 +5846,7 @@
+ 	int err = 0;
+ 	int prev_status;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 
+ 	prev_status = b43_status(dev);
+ 	/* Bring the device down... */
+@@ -5311,7 +5876,7 @@
+ out:
+ 	if (err)
+ 		wl->current_dev = NULL; /* Failed to init the dev. */
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ 
+ 	if (err) {
+ 		b43err(wl, "Controller restart FAILED\n");
+@@ -5336,7 +5901,8 @@
+ 
+ 	/* We don't support all 2 GHz channels on some devices */
+ 	limited_2g = phy->radio_ver == 0x2057 &&
+-		     (phy->radio_rev == 9 || phy->radio_rev == 14);
++		     (phy->radio_rev == 9 || phy->radio_rev == 13 ||
++		      phy->radio_rev == 14);
+ 	limited_5g = phy->radio_ver == 0x2057 &&
+ 		     phy->radio_rev == 9;
+ 
+@@ -5353,6 +5919,47 @@
+ 			hw->wiphy->bands[NL80211_BAND_5GHZ] = &b43_band_5GHz_aphy;
+ 	}
+ 
++	/* 802.11n at 20 MHz (module parameter ht), so far on radio 2057 rev 13
++	 * (BCM5357/53572) only, where it was tested: MCS 0-15 sent and
++	 * received, A-MPDUs, the short guard interval (ht_sgi). HT needs QoS
++	 * (WMM). Off by default while experimental.
++	 */
++	dev->phy.nphy_ht = false;
++	if (have_2ghz_phy && modparam_ht && modparam_qos &&
++	    phy->type == B43_PHYTYPE_N && phy->radio_ver == 0x2057 &&
++	    phy->radio_rev == 13) {
++		struct ieee80211_supported_band *band = &dev->wl->band_2ghz_ht;
++		struct ieee80211_sta_ht_cap *ht = &band->ht_cap;
++
++		*band = *hw->wiphy->bands[NL80211_BAND_2GHZ];
++		memset(ht, 0, sizeof(*ht));
++		ht->ht_supported = true;
++		ht->cap = WLAN_HT_CAP_SM_PS_DISABLED << IEEE80211_HT_CAP_SM_PS_SHIFT;
++		if (modparam_ht_sgi)
++			ht->cap |= IEEE80211_HT_CAP_SGI_20;
++		if (modparam_ht40) {
++			ht->cap |= IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
++				   IEEE80211_HT_CAP_DSSSCCK40;
++			if (modparam_ht_sgi)
++				ht->cap |= IEEE80211_HT_CAP_SGI_40;
++		}
++		ht->ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
++		ht->ampdu_density = IEEE80211_HT_MPDU_DENSITY_8;
++		ht->mcs.rx_mask[0] = 0xff;
++		ht->mcs.rx_mask[1] = 0xff;
++		ht->mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
++		/* ht=2: send one stream only (MCS 0-7), receive two */
++		if (modparam_ht == 2)
++			ht->mcs.tx_params |= IEEE80211_HT_MCS_TX_RX_DIFF;
++		hw->wiphy->bands[NL80211_BAND_2GHZ] = band;
++		dev->phy.nphy_ht = true;
++		/* A-MPDU: the microcode sends the block acks, b43 builds
++		 * the A-MPDUs it sends (ampdu.c) */
++		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
++		hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HT;
++		hw->max_tx_aggregation_subframes = B43_AMPDU_TX_WINDOW;
++	}
++
+ 	dev->phy.supports_2ghz = have_2ghz_phy;
+ 	dev->phy.supports_5ghz = have_5ghz_phy;
+ 
+@@ -5601,6 +6208,13 @@
+ 	(pdev->subsystem_vendor == PCI_VENDOR_ID_##_subvendor) &&	\
+ 	(pdev->subsystem_device == _subdevice)				)
+ 
++/* Free the ieee80211_hw (and with it wl) after removing the NAPI context. */
++static void b43_wl_free(struct b43_wl *wl)
++{
++	netif_napi_del(&wl->napi);
++	ieee80211_free_hw(wl->hw);
++}
++
+ #ifdef CPTCFG_B43_SSB
+ static void b43_sprom_fixup(struct ssb_bus *bus)
+ {
+@@ -5628,10 +6242,8 @@
+ 
+ static void b43_wireless_exit(struct b43_bus_dev *dev, struct b43_wl *wl)
+ {
+-	struct ieee80211_hw *hw = wl->hw;
+-
+ 	ssb_set_devtypedata(dev->sdev, NULL);
+-	ieee80211_free_hw(hw);
++	b43_wl_free(wl);
+ }
+ #endif
+ 
+@@ -5652,6 +6264,9 @@
+ 
+ 	/* fill hw info */
+ 	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
++	/* mac80211's fast TX path: far less code per frame (the TCP ACKs of
++	 * a forwarded upload), which matters with the 74K's 32 KB I-cache */
++	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+ 	ieee80211_hw_set(hw, SIGNAL_DBM);
+ 	ieee80211_hw_set(hw, MFP_CAPABLE);
+ 	hw->wiphy->interface_modes =
+@@ -5672,6 +6287,7 @@
+ 
+ 	wl->hw_registred = false;
+ 	hw->max_rates = 2;
++	hw->sta_data_size = sizeof(struct b43_sta);
+ 	SET_IEEE80211_DEV(hw, dev->dev);
+ 	if (is_valid_ether_addr(sprom->et1mac))
+ 		SET_IEEE80211_PERM_ADDR(hw, sprom->et1mac);
+@@ -5682,10 +6298,15 @@
+ 	wl->hw = hw;
+ 	mutex_init(&wl->mutex);
+ 	spin_lock_init(&wl->hardirq_lock);
++	spin_lock_init(&wl->tx_lock);
+ 	spin_lock_init(&wl->beacon_lock);
+ 	INIT_WORK(&wl->beacon_update_trigger, b43_beacon_update_trigger_work);
+ 	INIT_WORK(&wl->txpower_adjust_work, b43_phy_txpower_adjust_work);
++	INIT_WORK(&wl->txpower_check_work, b43_phy_txpower_check_work);
+ 	INIT_WORK(&wl->tx_work, b43_tx_work);
++	init_dummy_netdev(&wl->napi_dev);
++	skb_queue_head_init(&wl->rx_batch);
++	netif_napi_add(&wl->napi_dev, &wl->napi, b43_napi_poll, 64);
+ 
+ 	/* Initialize queues and flags. */
+ 	for (queue_num = 0; queue_num < B43_QOS_QUEUE_NUM; queue_num++) {
+@@ -5734,7 +6355,7 @@
+ 	return err;
+ 
+ bcma_err_wireless_exit:
+-	ieee80211_free_hw(wl->hw);
++	b43_wl_free(wl);
+ bcma_out:
+ 	kfree(dev);
+ 	return err;
+@@ -5764,7 +6385,7 @@
+ 	b43_rng_exit(wl);
+ 
+ 	b43_leds_unregister(wl);
+-	ieee80211_free_hw(wl->hw);
++	b43_wl_free(wl);
+ 	kfree(wldev->dev);
+ }
+ 
+diff -urN a/drivers/net/wireless/broadcom/b43/Makefile b/drivers/net/wireless/broadcom/b43/Makefile
+--- a/drivers/net/wireless/broadcom/b43/Makefile	2026-12-07 19:34:43.971515913 +0200
++++ b/drivers/net/wireless/broadcom/b43/Makefile	2026-12-07 19:34:42.380151740 +0200
+@@ -18,6 +18,7 @@
+ b43-y				+= sysfs.o
+ b43-y				+= xmit.o
+ b43-y				+= dma.o
++b43-y				+= ampdu.o
+ b43-$(CPTCFG_B43_PIO)		+= pio.o
+ b43-y				+= rfkill.o
+ b43-y				+= ppr.o
+diff -urN a/drivers/net/wireless/broadcom/b43/phy_common.c b/drivers/net/wireless/broadcom/b43/phy_common.c
+--- a/drivers/net/wireless/broadcom/b43/phy_common.c	2026-12-07 19:34:43.974095119 +0200
++++ b/drivers/net/wireless/broadcom/b43/phy_common.c	2026-12-07 19:34:42.430955701 +0200
+@@ -438,9 +438,17 @@
+ 	channelcookie = new_channel;
+ 	if (b43_current_band(dev->wl) == NL80211_BAND_5GHZ)
+ 		channelcookie |= B43_SHM_SH_CHAN_5GHZ;
+-	/* FIXME: set 40Mhz flag if required */
+-	if (0)
+-		channelcookie |= B43_SHM_SH_CHAN_40MHZ;
++	/*
++	 * 40 MHz: the centre channel, the one the PHY is tuned to and the TX
++	 * headers' channel code. Not the 40 MHz flag: with it (or with the
++	 * control channel) the microcode sends nothing, every frame fails
++	 * (ucode 784.2, radio 2057 rev 13).
++	 */
++	if (dev->phy.chandef && b43_is_40mhz(dev)) {
++		channelcookie = b43_center_channel(dev);
++		if (b43_current_band(dev->wl) == NL80211_BAND_5GHZ)
++			channelcookie |= B43_SHM_SH_CHAN_5GHZ;
++	}
+ 	savedcookie = b43_shm_read16(dev, B43_SHM_SHARED, B43_SHM_SH_CHAN);
+ 	b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_CHAN, channelcookie);
+ 
+@@ -482,13 +490,26 @@
+ 					 txpower_adjust_work);
+ 	struct b43_wldev *dev;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	dev = wl->current_dev;
+ 
+ 	if (likely(dev && (b43_status(dev) >= B43_STAT_STARTED)))
+ 		dev->phy.ops->adjust_txpower(dev);
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
++}
++
++void b43_phy_txpower_check_work(struct work_struct *work)
++{
++	struct b43_wl *wl = container_of(work, struct b43_wl,
++					 txpower_check_work);
++	struct b43_wldev *dev;
++
++	b43_lock(wl);
++	dev = wl->current_dev;
++	if (likely(dev && (b43_status(dev) >= B43_STAT_STARTED)))
++		b43_phy_txpower_check(dev, 0);
++	b43_unlock(wl);
+ }
+ 
+ void b43_phy_txpower_check(struct b43_wldev *dev, unsigned int flags)
+@@ -572,6 +593,15 @@
+ 	return dev->phy.chandef->width == NL80211_CHAN_WIDTH_40;
+ }
+ 
++/* The channel the radio tunes to: the control channel, or the centre of
++ * a 40 MHz channel */
++unsigned int b43_center_channel(struct b43_wldev *dev)
++{
++	if (!b43_is_40mhz(dev))
++		return dev->phy.chandef->chan->hw_value;
++	return ieee80211_frequency_to_channel(dev->phy.chandef->center_freq1);
++}
++
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/BmacPhyClkFgc */
+ void b43_phy_force_clock(struct b43_wldev *dev, bool force)
+ {
+diff -urN a/drivers/net/wireless/broadcom/b43/phy_common.h b/drivers/net/wireless/broadcom/b43/phy_common.h
+--- a/drivers/net/wireless/broadcom/b43/phy_common.h	2026-12-07 19:34:43.974252609 +0200
++++ b/drivers/net/wireless/broadcom/b43/phy_common.h	2026-12-07 19:34:42.431134956 +0200
+@@ -226,10 +226,14 @@
+ 
+ 	/* Band support flags. */
+ 	bool supports_2ghz;
++	/* 802.11n (HT20, no A-MPDU) on this N-PHY, see b43_setup_bands() */
++	bool nphy_ht;
+ 	bool supports_5ghz;
+ 
+ 	/* Is GMODE (2 GHz mode) bit enabled? */
+ 	bool gmode;
++	/* Is the PHY clocked for 40 MHz (core IOCTL bandwidth bits)? */
++	bool bw40;
+ 
+ 	/* After power reset full init has to be performed */
+ 	bool do_full_init;
+@@ -412,6 +416,8 @@
+  * 		See the docs below.
+  */
+ void b43_phy_txpower_check(struct b43_wldev *dev, unsigned int flags);
++struct work_struct;
++void b43_phy_txpower_check_work(struct work_struct *work);
+ /**
+  * enum b43_phy_txpower_check_flags - Flags for b43_phy_txpower_check()
+  *
+@@ -447,6 +453,7 @@
+ void b43_phyop_switch_analog_generic(struct b43_wldev *dev, bool on);
+ 
+ bool b43_is_40mhz(struct b43_wldev *dev);
++unsigned int b43_center_channel(struct b43_wldev *dev);
+ 
+ void b43_phy_force_clock(struct b43_wldev *dev, bool force);
+ 
+diff -urN a/drivers/net/wireless/broadcom/b43/phy_n.c b/drivers/net/wireless/broadcom/b43/phy_n.c
+--- a/drivers/net/wireless/broadcom/b43/phy_n.c	2026-12-07 19:34:43.989098777 +0200
++++ b/drivers/net/wireless/broadcom/b43/phy_n.c	2026-12-07 19:34:42.438197032 +0200
+@@ -767,6 +767,7 @@
+ 			}
+ 		}
+ 		break;
++	case 13: /* 2 GHz only */
+ 	case 14: /* 2 GHz only */
+ 		b43_radio_write(dev, R2057_RFPLL_LOOPFILTER_R1, 0x1b);
+ 		b43_radio_write(dev, R2057_CP_KPD_IDAC, 0x3f);
+@@ -785,6 +786,10 @@
+ 				txmix2g_tune_boost_pu = 0x0041;
+ 				/* TODO */
+ 				break;
++			case 13:
++				txmix2g_tune_boost_pu = 0x61;
++				pad2g_tune_pus = 0x53;
++				break;
+ 			case 14:
+ 				txmix2g_tune_boost_pu = 0x21;
+ 				pad2g_tune_pus = 0x23;
+@@ -870,6 +875,14 @@
+ 		saved_regs_radio[0] = b43_radio_read(dev, R2057_IQTEST_SEL_PU);
+ 		b43_radio_write(dev, R2057_IQTEST_SEL_PU, 0x11);
+ 		break;
++	case 13:
++		saved_regs_radio[0] = b43_radio_read(dev, R2057_IQTEST_SEL_PU);
++		saved_regs_radio[1] = b43_radio_read(dev, R2057v7_IQTEST_SEL_PU2);
++		b43_phy_set(dev, B43_NPHY_REV7_RF_CTL_MISC_REG3, 0x2);
++		b43_phy_set(dev, B43_NPHY_REV7_RF_CTL_OVER3, 0x2);
++		b43_radio_set(dev, R2057_IQTEST_SEL_PU, 0x1);
++		b43_radio_set(dev, R2057v7_IQTEST_SEL_PU2, 0x2);
++		break;
+ 	case 14:
+ 		saved_regs_radio[0] = b43_radio_read(dev, R2057_IQTEST_SEL_PU);
+ 		saved_regs_radio[1] = b43_radio_read(dev, R2057v7_IQTEST_SEL_PU2);
+@@ -921,6 +934,7 @@
+ 	case 9:
+ 		b43_radio_write(dev, R2057_IQTEST_SEL_PU, saved_regs_radio[0]);
+ 		break;
++	case 13:
+ 	case 14:
+ 		b43_radio_write(dev, R2057_IQTEST_SEL_PU, saved_regs_radio[0]);
+ 		b43_radio_write(dev, R2057v7_IQTEST_SEL_PU2, saved_regs_radio[1]);
+@@ -1026,7 +1040,8 @@
+ {
+ 	b43_radio_set(dev, R2057_XTALPUOVR_PINCTRL, 0x1);
+ 
+-	if (0) /* FIXME: Is this BCM43217 specific? */
++	/* FIXME: Is this BCM43217 specific? wl 5.110 sets it on radio rev 13 */
++	if (dev->phy.radio_rev == 13)
+ 		b43_radio_set(dev, R2057_XTALPUOVR_PINCTRL, 0x2);
+ 
+ 	b43_radio_set(dev, R2057_RFPLL_MISC_CAL_RESETN, 0x78);
+@@ -1527,7 +1542,7 @@
+ 		b43_nphy_stay_in_carrier_search(dev, 1);
+ 
+ 	for (i = 0; i < len; i++) {
+-		data[i] = (samples[i].i & 0x3FF << 10);
++		data[i] = (samples[i].i & 0x3FF) << 10;
+ 		data[i] |= samples[i].q & 0x3FF;
+ 	}
+ 	b43_ntab_write_bulk(dev, B43_NTAB32(17, 0), len, data);
+@@ -1543,7 +1558,10 @@
+ 					bool test)
+ {
+ 	int i;
+-	u16 bw, len, rot, angle;
++	u16 bw, len;
++	/* the phase step and phase in degrees, 16.16 fixed point: a u16 kept
++	 * only the fraction, 0 for 2.5 and 4 MHz at 20 MHz (a DC "tone") */
++	int rot, angle;
+ 	struct b43_c32 *samples;
+ 
+ 	bw = b43_is_40mhz(dev) ? 40 : 20;
+@@ -2489,10 +2507,84 @@
+ 	/* TODO */
+ }
+ 
++/*
++ * Radio 2057 rev 13 (BCM5357/53572) at 2.4 GHz: the RX gain control setup of
++ * wl 5.110.27 on the ASUS RT-N12 D1, from its register writes (laid out as
++ * b43-next's rev 14 one): the LNA and gain tables, clip detection, initial and
++ * clip gains, the clip thresholds and the CRS minimum powers.
++ */
++static void b43_nphy_gain_ctl_workarounds_2057_rev13_2g(struct b43_wldev *dev)
++{
++	static const u8 trloss[2] = { 0x09, 0x09 };
++	static const u8 lna1_gain[4] = { 0x0a, 0x0f, 0x13, 0x19 };
++	static const u8 lna2_gain[4] = { 0xff, 0x08, 0x0c, 0x10 };
++	static const u8 gain_db[10] = { 0xfc, 0xff, 0x02, 0x05, 0x05,
++					0x05, 0x05, 0x05, 0x05, 0x05 };
++	static const u8 gain_bits[10] = { 0x00, 0x01, 0x02, 0x03, 0x03,
++					  0x03, 0x03, 0x03, 0x03, 0x03 };
++	static const u8 tbl4[4] = { 0x00, 0x00, 0x00, 0x7f };
++	static const u16 rfseq_init[2] = { 0x5136, 0x5136 };
++	unsigned int c;
++
++	for (c = 0; c < 2; c++) {
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 0), 2, trloss);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 8), 4, lna1_gain);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 16), 4, lna2_gain);
++		b43_ntab_write_bulk(dev, B43_NTAB8(c, 32), 10, gain_db);
++		b43_ntab_write_bulk(dev, B43_NTAB8(2 + c, 32), 10, gain_bits);
++	}
++	b43_ntab_write_bulk(dev, B43_NTAB8(4, 16), 4, tbl4);
++	b43_ntab_write_bulk(dev, B43_NTAB8(4, 80), 4, tbl4);
++
++	b43_phy_set(dev, B43_NPHY_C1_CGAINI, B43_NPHY_C1_CGAINI_CL2DETECT);
++	b43_phy_set(dev, B43_NPHY_C2_CGAINI, B43_NPHY_C2_CGAINI_CL2DETECT);
++
++	for (c = 0; c < 2; c++) {
++		u16 r = c ? 0x2a7 : 0x020;	/* REV3_Cx_INITGAIN_A */
++
++		b43_phy_write(dev, B43_PHY_N(r + 0), 0x006c);	/* INITGAIN_A */
++		b43_phy_write(dev, B43_PHY_N(r + 1), 0x0514);	/* INITGAIN_B */
++		b43_phy_write(dev, B43_PHY_N(r + 2), 0x002c);	/* CLIP_HIGAIN_A */
++		b43_phy_write(dev, B43_PHY_N(r + 3), 0x0224);	/* CLIP_HIGAIN_B */
++	}
++	b43_phy_write(dev, B43_PHY_N(0x037), 0x0024);	/* REV3_C1_CLIP_LOGAIN_A */
++	b43_phy_write(dev, B43_PHY_N(0x038), 0x0318);	/* REV3_C1_CLIP_LOGAIN_B */
++	b43_phy_write(dev, B43_PHY_N(0x2ad), 0x0024);	/* REV3_C2_CLIP_LOGAIN_A */
++	b43_phy_write(dev, B43_PHY_N(0x2ae), 0x0318);	/* REV3_C2_CLIP_LOGAIN_B */
++
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x106), 2, rfseq_init);
++
++	b43_phy_write(dev, B43_NPHY_C1_NBCLIPTHRES, 0x0012);
++	b43_phy_write(dev, B43_NPHY_C2_NBCLIPTHRES, 0x0012);
++	b43_phy_maskset(dev, B43_NPHY_CRSMINPOWERL0, 0xFF00, 0x0042);
++	b43_phy_maskset(dev, B43_NPHY_CRSMINPOWERU0, 0xFF00, 0x0042);
++	b43_phy_maskset(dev, B43_NPHY_BPHYCRSMINPOWER0, 0xFF00, 0x0046);
++	b43_phy_maskset(dev, B43_PHY_N(0x323), 0xFF00, 0x0040);
++	b43_phy_write(dev, B43_PHY_N(0x169), 0x1c02);
++	b43_phy_write(dev, B43_PHY_N(0x300), 0x0155);
++	b43_phy_write(dev, B43_PHY_N(0x301), 0x0155);
++
++	/* The RF sequence of an upper gain update (RX gain, clear HIQ
++	 * disable, HPF bandwidth), with wl's delays */
++	{
++		u8 events[] = { 0x7, 0x8, 0xe };
++		u8 delays[] = { 0x6, 0xf, 0x1 };
++
++		b43_nphy_set_rf_sequence(dev, B43_RFSEQ_UPDATE_GAINU, events,
++					 delays, ARRAY_SIZE(events));
++	}
++}
++
+ static void b43_nphy_gain_ctl_workarounds_rev7(struct b43_wldev *dev)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+ 
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13 &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
++		b43_nphy_gain_ctl_workarounds_2057_rev13_2g(dev);
++		return;
++	}
++
+ 	switch (phy->rev) {
+ 	/* TODO */
+ 	}
+@@ -2771,8 +2863,10 @@
+ 		b43_phy_write(dev, B43_NPHY_FORCEFRONT1, 0x1B0);
+ 	}
+ 
++	/* wl on rev 17: 0xa0 at 20 MHz, 0x64 at 40 MHz (register dump) */
+ 	if (phy->rev >= 16)
+-		b43_phy_maskset(dev, B43_NPHY_TXTAILCNT, ~0xFF, 0xa0);
++		b43_phy_maskset(dev, B43_NPHY_TXTAILCNT, ~0xFF,
++				b43_is_40mhz(dev) ? 0x64 : 0xa0);
+ 	else if (phy->rev >= 8)
+ 		b43_phy_maskset(dev, B43_NPHY_TXTAILCNT, ~0xFF, 0x72);
+ 
+@@ -2801,6 +2895,14 @@
+ 
+ 	bcap_val = b43_radio_read(dev, R2057_RCCAL_BCAP_VAL);
+ 	scap_val = b43_radio_read(dev, R2057_RCCAL_SCAP_VAL);
++	/* Radio 2057 rev 13: the S cap reads 0 here; wl 5.110's LPF values
++	 * on the RT-N12 D1 carry an S cap equal to the B cap */
++	if (phy->radio_rev == 13) {
++		b43dbg(dev->wl, "RC cal: B cap %u, S cap %u\n", bcap_val,
++		       scap_val);
++		if (!scap_val)
++			scap_val = bcap_val;
++	}
+ 
+ 	if (b43_nphy_ipa(dev)) {
+ 		bool ghz2 = b43_current_band(dev->wl) == NL80211_BAND_2GHZ;
+@@ -2873,6 +2975,7 @@
+ 
+ 			rccal_ovrd = true;
+ 			break;
++		case 13:
+ 		case 14:
+ 			for (core = 0; core < 2; core++) {
+ 				bcap_val_11b[core] = bcap_val;
+@@ -2886,7 +2989,8 @@
+ 
+ 			bcap_val_11n_20[1] = bcap_val + 16;
+ 			scap_val_11n_20[1] = scap_val + 16;
+-			lpf_ofdm_20mhz[1] = 3;
++			/* rev 13: wl 5.110 uses 2 here */
++			lpf_ofdm_20mhz[1] = phy->radio_rev == 13 ? 2 : 3;
+ 
+ 			bcap_val_11n_40[0] = bcap_val + 20;
+ 			scap_val_11n_40[0] = scap_val + 20;
+@@ -2958,6 +3062,10 @@
+ 				       rx2tx_lut_40_11n[core]);
+ 			b43_ntab_write(dev, B43_NTAB16(7, 0x159 + core * 16),
+ 				       rx2tx_lut_40_11n[core]);
++			/* rev 13: wl 5.110 then puts the 11b value at 0x158 */
++			if (phy->radio_rev == 13)
++				b43_ntab_write(dev, B43_NTAB16(7, 0x158 + core * 16),
++					       rx2tx_lut_20_11b[core]);
+ 		}
+ 	}
+ 
+@@ -3048,6 +3156,18 @@
+ 					b43_radio_write(dev, 0xE8, 0x16);
+ 				}
+ 				break;
++			case 13:
++				/* the order and values of wl 5.110 on the RT-N12 D1 */
++				for (core = 0; core < 2; core++) {
++					int o = core ? 0x85 : 0;
++
++					b43_radio_write(dev, o + R2057_IPA2G_CASCONV_CORE0, 0x13);
++					b43_radio_write(dev, o + R2057_IPA2G_IMAIN_CORE0, 0x26);
++					b43_radio_write(dev, o + R2057_IPA2G_BIAS_FILTER_CORE0, 0xee);
++					b43_radio_write(dev, o + R2057_PAD2G_IDACS_CORE0, 0x8a);
++					b43_radio_write(dev, o + R2057_PAD_BIAS_FILTER_BWS_CORE0, 0x3e);
++				}
++				break;
+ 			case 14:
+ 				for (core = 0; core < 2; core++) {
+ 					int o = core ? 0x85 : 0;
+@@ -3138,6 +3258,28 @@
+ 
+ 	b43_nphy_gain_ctl_workarounds(dev);
+ 
++	/* Radio 2057 rev 13: the energy detect thresholds wl 5.110 writes,
++	 * those of revs 3-6 */
++	if (phy->radio_rev == 13) {
++		static const u16 ed[][2] = {
++			{ B43_NPHY_ED_CRS40ASSERTTHRESH0, 0x03eb },
++			{ B43_NPHY_ED_CRS40ASSERTTHRESH1, 0x03eb },
++			{ B43_NPHY_ED_CRS40DEASSERTTHRESH0, 0x0341 },
++			{ B43_NPHY_ED_CRS40DEASSERTTHRESH1, 0x0341 },
++			{ B43_NPHY_ED_CRS20LASSERTTHRESH0, 0x042b },
++			{ B43_NPHY_ED_CRS20LASSERTTHRESH1, 0x042b },
++			{ B43_NPHY_ED_CRS20LDEASSERTTHRESH0, 0x0381 },
++			{ B43_NPHY_ED_CRS20LDEASSERTTHRESH1, 0x0381 },
++			{ B43_NPHY_ED_CRS20UASSERTTHRESH0, 0x042b },
++			{ B43_NPHY_ED_CRS20UASSERTTHRESH1, 0x042b },
++			{ B43_NPHY_ED_CRS20UDEASSERTTHRESH0, 0x0381 },
++			{ B43_NPHY_ED_CRS20UDEASSERTTHRESH1, 0x0381 },
++		};
++
++		for (core = 0; core < ARRAY_SIZE(ed); core++)
++			b43_phy_write(dev, ed[core][0], ed[core][1]);
++	}
++
+ 	/* TODO
+ 	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x08), 4,
+ 			    aux_adc_vmid_rev7_core0);
+@@ -3947,6 +4089,11 @@
+ 
+ 	u32 tmp;
+ 	s32 rssi[4] = { };
++	static const u8 rfseq_off[4] = { 11, 27, 15, 31 };
++	u16 rfseq_save[4];
++	bool rev13 = phy->radio_ver == 0x2057 && phy->radio_rev == 13;
++	u16 reg2ff = 0;
++	int c;
+ 
+ 	if (phy->chandef->chan->flags & IEEE80211_CHAN_NO_IR)
+ 		return;
+@@ -3954,6 +4101,25 @@
+ 	if (b43_nphy_ipa(dev))
+ 		b43_nphy_ipa_internal_tssi_setup(dev);
+ 
++	/* Radio 2057 rev 13: wl 5.110 also sets RF sequencer table 8 and puts
++	 * the PA and TR switch under override before measuring. */
++	if (rev13) {
++		reg2ff = b43_phy_read(dev, 0x2ff);
++		for (c = 0; c < 4; c++)
++			rfseq_save[c] = b43_ntab_read(dev, B43_NTAB16(8, rfseq_off[c]));
++		b43_ntab_write(dev, B43_NTAB16(8, 11), 0x01a9);
++		b43_ntab_write(dev, B43_NTAB16(8, 27), 0x01a9);
++		b43_ntab_write(dev, B43_NTAB16(8, 15), 0x0002);
++		b43_ntab_write(dev, B43_NTAB16(8, 31), 0x0002);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++		b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, false, 0);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 3);
++		/* wl's TSSI mux for the measurement; 0x01 in operation */
++		b43_radio_write(dev, 0x17b, 0x11);
++		b43_radio_write(dev, 0x19b, 0x11);
++	}
++
+ 	if (phy->rev >= 19)
+ 		b43_nphy_rf_ctl_override_rev19(dev, 0x1000, 0, 3, false, 0);
+ 	else if (phy->rev >= 7)
+@@ -3976,6 +4142,16 @@
+ 	else if (phy->rev >= 3)
+ 		b43_nphy_rf_ctl_override(dev, 0x2000, 0, 3, true);
+ 
++	if (rev13) {
++		b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, true, 0);
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++		b43_phy_write(dev, 0x2ff, reg2ff);
++		b43_radio_write(dev, 0x17b, 0x01);
++		b43_radio_write(dev, 0x19b, 0x01);
++		for (c = 0; c < 4; c++)
++			b43_ntab_write(dev, B43_NTAB16(8, rfseq_off[c]), rfseq_save[c]);
++	}
++
+ 	if (phy->rev >= 19) {
+ 		/* TODO */
+ 		return;
+@@ -4052,6 +4228,71 @@
+ }
+ 
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxPwrCtrlSetup */
++/* The 40 MHz entries (52-99) of the per-rate power offsets, derived from
++ * SPROM as brcmsmac's wlc_phy_txpwr_apply_nphy() does for the 2 GHz band on
++ * N-PHY rev >= 5 (mcs2gpo[4..7], cddpo, stbcpo, bw40po), and placed on the
++ * same reference as the 20 MHz entries via OFDM 6M (entry 4). Units are
++ * brcmsmac's (2 per SPROM nibble). Without this they stay 0 (no backoff). */
++static int modparam_ht40_ppr = 1;
++module_param_named(ht40_ppr, modparam_ht40_ppr, int, 0444);
++MODULE_PARM_DESC(ht40_ppr, "Fill the 40 MHz per-rate power offsets from SPROM (default 1)");
++
++static void b43_nphy_srom_conv(int *s, const u16 *po, int maxp, int a, int b)
++{
++	int r;
++
++	for (r = a; r <= b; r++)
++		s[r] = maxp - 2 * ((po[(r - a) >> 2] >> (4 * ((r - a) & 3))) & 0xf);
++}
++
++static void b43_nphy_mcs_to_ofdm(int *s, int ofdm_a, int ofdm_b, int mcs_a)
++{
++	int r1, r2;
++
++	for (r1 = ofdm_a, r2 = mcs_a; r1 <= ofdm_b; r1++, r2++) {
++		s[r1] = s[r2];
++		if (r1 == ofdm_a)
++			s[++r1] = s[r2];
++	}
++}
++
++static void b43_nphy_ppr40_2g(struct b43_wldev *dev)
++{
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct ssb_sprom *sprom = dev->dev->bus_sprom;
++	int s[101], maxp = 0x7f, ref, r;
++	u16 ofdm[2] = { sprom->ofdm2gpo & 0xffff, sprom->ofdm2gpo >> 16 };
++	int cdd = sprom->cddpo & 0xf, stbc = sprom->stbcpo & 0xf;
++	int bw40 = sprom->bw40po & 0xf;
++
++	b43_nphy_srom_conv(s, ofdm, maxp, 4, 11);
++	b43_nphy_srom_conv(s, &sprom->mcs2gpo[4], maxp, 68, 75);
++	b43_nphy_mcs_to_ofdm(s, 52, 59, 68);
++	b43_nphy_srom_conv(s, &sprom->mcs2gpo[4], maxp, 76, 83);
++	for (r = 76; r <= 83; r++)
++		s[r] -= 2 * cdd;
++	b43_nphy_mcs_to_ofdm(s, 60, 67, 76);
++	b43_nphy_srom_conv(s, &sprom->mcs2gpo[4], maxp, 84, 91);
++	for (r = 84; r <= 91; r++)
++		s[r] -= 2 * stbc;
++	b43_nphy_srom_conv(s, &sprom->mcs2gpo[6], maxp, 92, 99);
++	for (r = 52; r <= 99; r++)
++		s[r] -= 2 * bw40;
++
++	/* entry 4 (OFDM 6M): b43's offset there = (maxp - s[4]) - ref */
++	ref = (maxp - s[4]) - nphy->tx_power_offset[4];
++	for (r = 52; r <= 99; r++) {
++		int o = (maxp - s[r]) - ref;
++
++		nphy->tx_power_offset[r] = clamp(o, 0, 127);
++	}
++	b43info(dev->wl, "ppr40: mcs2gpo4-7 %04x %04x %04x %04x cdd %d stbc %d bw40 %d: 40 SISO %d..%d SDM %d..%d\n",
++	       sprom->mcs2gpo[4], sprom->mcs2gpo[5], sprom->mcs2gpo[6],
++	       sprom->mcs2gpo[7], cdd, stbc, bw40, nphy->tx_power_offset[68],
++	       nphy->tx_power_offset[75], nphy->tx_power_offset[92],
++	       nphy->tx_power_offset[99]);
++}
++
+ static void b43_nphy_tx_power_ctl_setup(struct b43_wldev *dev)
+ {
+ 	struct b43_phy *phy = &dev->phy;
+@@ -4144,6 +4385,26 @@
+ 	if (ppr_max) {
+ 		target[0] = ppr_max;
+ 		target[1] = ppr_max;
++
++		/*
++		 * The per-rate powers relative to the target, for the adjusted
++		 * power table (as brcmsmac's tx_power_offset[]): b43's PPR
++		 * rates are in the order of its first 52 entries (CCK, OFDM,
++		 * OFDM CDD, MCS 20 MHz SISO, CDD, STBC, SDM). 40 MHz: none yet.
++		 * So far only on radio 2057 rev 13, where it was tested.
++		 */
++		memset(nphy->tx_power_offset, 0, sizeof(nphy->tx_power_offset));
++		for (i = 0; phy->radio_ver == 0x2057 && phy->radio_rev == 13 &&
++			    i < B43_PPR_RATES_NUM &&
++			    i < ARRAY_SIZE(nphy->tx_power_offset); i++) {
++			u8 r = nphy->tx_pwr_max_ppr.__all_rates[i];
++
++			nphy->tx_power_offset[i] = r && r < ppr_max ? ppr_max - r : 0;
++		}
++		if (modparam_ht40_ppr && phy->radio_ver == 0x2057 &&
++		    phy->radio_rev == 13 &&
++		    b43_current_band(dev->wl) == NL80211_BAND_2GHZ)
++			b43_nphy_ppr40_2g(dev);
+ 	}
+ 
+ 	if (dev->phy.rev >= 3) {
+@@ -4256,8 +4517,10 @@
+ 		rf_pwr_offset_table = b43_ntab_get_rf_pwr_offset_table(dev);
+ 		if (!rf_pwr_offset_table)
+ 			return;
+-		/* TODO: Enable this once we have gains configured */
+-		return;
++		/* TODO: Enable this once we have gains configured; on radio
++		 * 2057 rev 13 the gains match wl 5.110, which uploads it */
++		if (phy->radio_ver != 0x2057 || phy->radio_rev != 13)
++			return;
+ 	}
+ 
+ 	for (i = 0; i < 128; i++) {
+@@ -4491,93 +4754,83 @@
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/CalcRxIqComp */
+ static void b43_nphy_calc_rx_iq_comp(struct b43_wldev *dev, u8 mask)
+ {
+-	int i;
+-	s32 iq;
+-	u32 ii;
+-	u32 qq;
+-	int iq_nbits, qq_nbits;
+-	int arsh, brsh;
+-	u16 tmp, a, b;
+-
++	/*
++	 * As brcmsmac's wlc_phy_calc_rx_iq_comp_nphy(): 32-bit arithmetic (a,
++	 * b and the divisors were u16 and overflowed), a = -(iq << s) + ii >> t
++	 * (the whole sum was negated), and up to three retries.
++	 */
+ 	struct nphy_iq_est est;
+ 	struct b43_phy_n_iq_comp old;
+ 	struct b43_phy_n_iq_comp new = { };
+-	bool error = false;
++	int i, retry;
++	bool error;
+ 
+ 	if (mask == 0)
+ 		return;
+ 
+ 	b43_nphy_rx_iq_coeffs(dev, false, &old);
+ 	b43_nphy_rx_iq_coeffs(dev, true, &new);
+-	b43_nphy_rx_iq_est(dev, &est, 0x4000, 32, false);
+-	new = old;
+ 
+-	for (i = 0; i < 2; i++) {
+-		if (i == 0 && (mask & 1)) {
+-			iq = est.iq0_prod;
+-			ii = est.i0_pwr;
+-			qq = est.q0_pwr;
+-		} else if (i == 1 && (mask & 2)) {
+-			iq = est.iq1_prod;
+-			ii = est.i1_pwr;
+-			qq = est.q1_pwr;
+-		} else {
+-			continue;
+-		}
++	for (retry = 0; retry <= 3; retry++) {
++		b43_nphy_rx_iq_est(dev, &est, 0x4000, 32, false);
++		new = old;
++		error = false;
+ 
+-		if (ii + qq < 2) {
+-			error = true;
+-			break;
+-		}
++		for (i = 0; i < 2; i++) {
++			s32 iq, a, b, temp;
++			u32 ii, qq;
++			int iq_nbits, qq_nbits, arsh, brsh;
+ 
+-		iq_nbits = fls(abs(iq));
+-		qq_nbits = fls(qq);
++			if (!(mask & (1 << i)))
++				continue;
++			iq = i ? est.iq1_prod : est.iq0_prod;
++			ii = i ? est.i1_pwr : est.i0_pwr;
++			qq = i ? est.q1_pwr : est.q0_pwr;
+ 
+-		arsh = iq_nbits - 20;
+-		if (arsh >= 0) {
+-			a = -((iq << (30 - iq_nbits)) + (ii >> (1 + arsh)));
+-			tmp = ii >> arsh;
+-		} else {
+-			a = -((iq << (30 - iq_nbits)) + (ii << (-1 - arsh)));
+-			tmp = ii << -arsh;
+-		}
+-		if (tmp == 0) {
+-			error = true;
+-			break;
+-		}
+-		a /= tmp;
++			if (ii + qq < 2) {
++				error = true;
++				break;
++			}
+ 
+-		brsh = qq_nbits - 11;
+-		if (brsh >= 0) {
+-			b = (qq << (31 - qq_nbits));
+-			tmp = ii >> brsh;
+-		} else {
+-			b = (qq << (31 - qq_nbits));
+-			tmp = ii << -brsh;
+-		}
+-		if (tmp == 0) {
+-			error = true;
+-			break;
+-		}
+-		b = int_sqrt(b / tmp - a * a) - (1 << 10);
++			iq_nbits = fls(abs(iq));
++			qq_nbits = fls(qq);
+ 
+-		if (i == 0 && (mask & 0x1)) {
+-			if (dev->phy.rev >= 3) {
+-				new.a0 = a & 0x3FF;
+-				new.b0 = b & 0x3FF;
++			arsh = iq_nbits - 20;
++			if (arsh >= 0) {
++				a = -(iq << (30 - iq_nbits)) + (s32)(ii >> (1 + arsh));
++				temp = (s32)(ii >> arsh);
+ 			} else {
+-				new.a0 = b & 0x3FF;
+-				new.b0 = a & 0x3FF;
++				a = -(iq << (30 - iq_nbits)) + (s32)(ii << (-1 - arsh));
++				temp = (s32)(ii << -arsh);
++			}
++			if (temp == 0) {
++				error = true;
++				break;
+ 			}
+-		} else if (i == 1 && (mask & 0x2)) {
+-			if (dev->phy.rev >= 3) {
+-				new.a1 = a & 0x3FF;
+-				new.b1 = b & 0x3FF;
++			a /= temp;
++
++			brsh = qq_nbits - 11;
++			b = (s32)(qq << (31 - qq_nbits));
++			temp = brsh >= 0 ? (s32)(ii >> brsh) : (s32)(ii << -brsh);
++			if (temp == 0) {
++				error = true;
++				break;
++			}
++			b /= temp;
++			b -= a * a;
++			b = (s32)int_sqrt((unsigned long)b);
++			b -= 1 << 10;
++
++			if (i == 0) {
++				new.a0 = (dev->phy.rev >= 3 ? a : b) & 0x3FF;
++				new.b0 = (dev->phy.rev >= 3 ? b : a) & 0x3FF;
+ 			} else {
+-				new.a1 = b & 0x3FF;
+-				new.b1 = a & 0x3FF;
++				new.a1 = (dev->phy.rev >= 3 ? a : b) & 0x3FF;
++				new.b1 = (dev->phy.rev >= 3 ? b : a) & 0x3FF;
+ 			}
+ 		}
++		if (!error)
++			break;
+ 	}
+ 
+ 	if (error)
+@@ -4687,6 +4940,10 @@
+ 
+ 	for (i = 0; i < 2; i++) {
+ 		tmp = buffer[5 + i];
++		/* wl 5.110 leaves the LO feed-through table at 0 on radio
++		 * 2057 rev 13 (its LO correction is elsewhere) */
++		if (dev->phy.radio_ver == 0x2057 && dev->phy.radio_rev == 13)
++			tmp = 0;
+ 		real_part = (tmp >> 8) & 0xFF;
+ 		imag_part = (tmp & 0xFF);
+ 		b43_phy_write(dev, B43_NPHY_TABLE_ADDR,
+@@ -4834,6 +5091,34 @@
+ 	}
+ }
+ 
++/*
++ * Put back the radio registers b43_nphy_tx_cal_radio_setup_rev7() saved, as
++ * brcmsmac's wlc_phy_txcal_radio_cleanup_nphy() does (from b43-next). Left
++ * as the calibration set them, the TX path stays in I/Q calibration mode.
++ */
++static void b43_nphy_tx_cal_radio_cleanup_rev7(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	u16 *save = dev->phy.n->tx_rx_cal_radio_saveregs;
++	int core, off;
++	u16 r;
++
++	for (core = 0; core < 2; core++) {
++		r = core ? 0x20 : 0;
++		off = core * 11;
++
++		b43_radio_write(dev, r + R2057_TX0_TX_SSI_MASTER, save[off + 0]);
++		b43_radio_write(dev, r + R2057_TX0_IQCAL_VCM_HG, save[off + 1]);
++		b43_radio_write(dev, r + R2057_TX0_IQCAL_IDAC, save[off + 2]);
++		b43_radio_write(dev, r + R2057_TX0_TSSI_VCM, save[off + 3]);
++		b43_radio_write(dev, r + R2057_TX0_TX_SSI_MUX, save[off + 5]);
++		if (phy->radio_rev != 5)
++			b43_radio_write(dev, r + R2057_TX0_TSSIA, save[off + 6]);
++		b43_radio_write(dev, r + R2057_TX0_TSSIG, save[off + 7]);
++		b43_radio_write(dev, r + R2057_TX0_TSSI_MISC1, save[off + 8]);
++	}
++}
++
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxCalRadioSetup */
+ static void b43_nphy_tx_cal_radio_setup(struct b43_wldev *dev)
+ {
+@@ -5106,7 +5391,24 @@
+ 		b43_phy_write(dev, B43_NPHY_RFCTL_INTC2, regs[8]);
+ 		b43_phy_write(dev, B43_NPHY_PAPD_EN0, regs[9]);
+ 		b43_phy_write(dev, B43_NPHY_PAPD_EN1, regs[10]);
++
++		/*
++		 * Release the RF control overrides b43_nphy_tx_cal_phy_setup()
++		 * set, as brcmsmac's wlc_phy_txcal_phycleanup_nphy() does (from
++		 * b43-next): the RX LPF bandwidth, and for the internal
++		 * calibration the PA (rev 8+). And the T/R switch override
++		 * bits the intc override left in 0x2ff.
++		 */
++		if (dev->phy.rev >= 7 && dev->phy.rev < 19) {
++			b43_nphy_rf_ctl_override_rev7(dev, 0x80, 0, 0, true, 1);
++			b43_phy_write(dev, 0x2ff, regs[13]);
++		}
++
+ 		b43_nphy_reset_cca(dev);
++
++		if (dev->phy.n->use_int_tx_iq_lo_cal && dev->phy.rev >= 8 &&
++		    dev->phy.rev < 19)
++			b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0x3, true, 0);
+ 	} else {
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C1, 0x0FFF, regs[0]);
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C2, 0x0FFF, regs[1]);
+@@ -5118,6 +5420,353 @@
+ 	}
+ }
+ 
++/**************************************************
++ * PA pre-distortion (PAPD) calibration, radio 2057 rev 13
++ **************************************************/
++
++/*
++ * brcmsmac's IPA PAPD calibration (wlc_phy_a4() and its helpers) for the
++ * rev 7+ 2 GHz path, with the radio 2057 rev 13 values wl 5.110 uses on the
++ * ASUS RT-N12 D1: coupler attenuation 0xf2, a PAD gain search from code 14
++ * down, the search's settle window of 55 and correlation shift 0x10.
++ * The PAPD engine fills epsilon tables 31/33.
++ *
++ * Experimental (papd=1): the search does not always end where wl's does
++ * (core 1 found code 6 or 8 where wl finds 8) and throughput on the RT-N12 D1
++ * did not improve with the compensation on.
++ */
++static bool modparam_papd;
++module_param_named(papd, modparam_papd, bool, 0444);
++MODULE_PARM_DESC(papd, "PAPD calibration on radio 2057 rev 13 (experimental, 0 default)");
++
++static const u32 b43_nphy_papd_scaltbl[] = {
++	0x0ae2002f, 0x0a3b0032, 0x09a70035, 0x09220038,
++	0x0887003c, 0x081f003f, 0x07a20043, 0x07340047,
++	0x06d2004b, 0x067a004f, 0x06170054, 0x05bf0059,
++	0x0571005e, 0x051e0064, 0x04d3006a, 0x04910070,
++	0x044c0077, 0x040f007e, 0x03d90085, 0x03a1008d,
++	0x036f0095, 0x033d009e, 0x030b00a8, 0x02e000b2,
++	0x02b900bc, 0x029200c7, 0x026d00d3, 0x024900e0,
++	0x022900ed, 0x020a00fb, 0x01ec010a, 0x01d0011a,
++	0x01b7012a, 0x019e013c, 0x0187014f, 0x01720162,
++	0x015d0177, 0x0149018e, 0x013701a5, 0x012601be,
++	0x011501d9, 0x010501f5, 0x00f70212, 0x00e90232,
++	0x00dc0253, 0x00d00276, 0x00c4029c, 0x00b902c3,
++	0x00af02ed, 0x00a5031a, 0x009c0349, 0x0093037a,
++	0x008b03af, 0x008303e7, 0x007c0422, 0x00750461,
++	0x006e04a3, 0x006804ea, 0x00620534, 0x005d0583,
++	0x005805d7, 0x0053062f, 0x004e068d, 0x004a06f1
++};
++
++#define B43_NPHY_PAPD_EPS_TBL(core)	((core) ? 33 : 31)
++#define B43_NPHY_PAPD_SCAL_TBL(core)	((core) ? 34 : 32)
++#define B43_NPHY_PAPD_EN(core)		((core) ? B43_NPHY_PAPD_EN1 : \
++						  B43_NPHY_PAPD_EN0)
++#define B43_NPHY_PAPD_SHIFTS(core)	((core) ? B43_NPHY_PAPD_CAL_SHIFTS1 : \
++						  B43_NPHY_PAPD_CAL_SHIFTS0)
++#define B43_NPHY_PAPD_EPS_ADJ(core)	((core) ? B43_NPHY_EPS_TABLE_ADJ1 : \
++						  B43_NPHY_EPS_TABLE_ADJ0)
++#define B43_NPHY_PAPD_CAL_YREF		B43_NPHY_PAPD_CAL_YREFEPSILON
++#define B43_NPHY_PAPD_CAL_CORR_SHIFT	B43_PHY_N(0x2E5)
++#define B43_NPHY_PAPD_CAL_START		B43_PHY_N(0x2BE)
++
++struct b43_nphy_papd_state {
++	u16 afectl[2];
++	u16 afeover[2];
++	u16 atten[2];
++	u16 bbmult;
++};
++
++static void b43_nphy_papd_decode_eps(u32 eps, s32 *re, s32 *im)
++{
++	*im = sign_extend32(eps >> 13, 12);
++	*re = sign_extend32(eps & 0x1fff, 12);
++}
++
++static void b43_nphy_papd_set_bbmult(struct b43_wldev *dev, u8 m0, u8 m1)
++{
++	b43_ntab_write(dev, B43_NTAB16(15, 87), (m0 << 8) | m1);
++	b43_ntab_write(dev, B43_NTAB16(15, 95), (m0 << 8) | m1);
++}
++
++/* brcmsmac wlc_phy_papd_cal_setup_nphy(), rev 7+, 2 GHz */
++static void b43_nphy_papd_cal_setup(struct b43_wldev *dev,
++				    struct b43_nphy_papd_state *st, u8 core)
++{
++	u8 off = core ^ 1;
++	u16 atten0 = core ? R2057_TX1_TXRXCOUPLE_2G_ATTEN :
++			    R2057_TX0_TXRXCOUPLE_2G_ATTEN;
++	u16 atten1 = off ? R2057_TX1_TXRXCOUPLE_2G_ATTEN :
++			   R2057_TX0_TXRXCOUPLE_2G_ATTEN;
++	u16 afectl0 = core ? B43_NPHY_AFECTL_C2 : B43_NPHY_AFECTL_C1;
++	u16 afectl1 = core ? B43_NPHY_AFECTL_C1 : B43_NPHY_AFECTL_C2;
++	u16 afeover0 = core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1;
++	u16 afeover1 = core ? B43_NPHY_AFECTL_OVER1 : B43_NPHY_AFECTL_OVER;
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, b43_nphy_read_lpf_ctl(dev, 0),
++				      0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x800, 0, 1 << core, false, 0);
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_TX_PU, 1,
++					     1 << core, false);
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_TX_PU, 0,
++					     1 << off, false);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0x3, false, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x4, 1, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1, 0, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x2, 1, 1 << core, false, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x100, 0, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x200, 1, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x400, 0, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 1, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x20, 0, 1 << core, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x10, 0, 1 << core, false, 1);
++
++	st->afectl[core] = b43_phy_read(dev, afectl0);
++	st->afeover[core] = b43_phy_read(dev, afeover0);
++	st->afectl[off] = b43_phy_read(dev, afectl1);
++	st->afeover[off] = b43_phy_read(dev, afeover1);
++	b43_phy_mask(dev, afectl0, ~0x4);
++	b43_phy_set(dev, afeover0, 0x4);
++	b43_phy_set(dev, afectl1, 0x4);
++	b43_phy_set(dev, afeover1, 0x4);
++
++	st->atten[core] = b43_radio_read(dev, atten0);
++	st->atten[off] = b43_radio_read(dev, atten1);
++	b43_radio_write(dev, atten0 + 1, 0xc);	/* PWRUP */
++	b43_radio_write(dev, atten0, 0xf2);
++	b43_radio_write(dev, atten1 + 1, 0);
++	b43_radio_write(dev, atten1, 0xff);
++
++	b43_nphy_tx_tone(dev, 4000, 181, false, false, false);
++	b43_phy_set(dev, B43_NPHY_PAPD_EN(core), 0x1);
++	b43_phy_set(dev, B43_NPHY_PAPD_SHIFTS(core), 0x2000);
++	b43_phy_mask(dev, B43_NPHY_PAPD_EN(off), ~0x1);
++	b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(off), ~0x2000);
++}
++
++/* brcmsmac wlc_phy_papd_cal_cleanup_nphy(), rev 7+, 2 GHz */
++static void b43_nphy_papd_cal_cleanup(struct b43_wldev *dev,
++				      struct b43_nphy_papd_state *st)
++{
++	u8 core;
++
++	b43_nphy_stop_playback(dev);
++	for (core = 0; core < 2; core++) {
++		u16 atten = core ? R2057_TX1_TXRXCOUPLE_2G_ATTEN :
++				   R2057_TX0_TXRXCOUPLE_2G_ATTEN;
++
++		b43_radio_write(dev, atten + 1, 0);
++		b43_radio_write(dev, atten, st->atten[core]);
++	}
++	b43_nphy_rf_ctl_override_rev7(dev, 0x4, 0, 0x3, true, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x2, 0, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1, 0, 0x3, true, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x4, 0, 0x3, true, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x800, 1, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0x3, true, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x800, 0, 0x3, true, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1000, 0, 0x3, true, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x4, 1, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1, 0, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x2, 1, 0x3, true, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x100, 0, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x200, 1, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x400, 0, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 1, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x20, 0, 0x3, true, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x10, 0, 0x3, true, 1);
++	for (core = 0; core < 2; core++) {
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_C2 :
++			      B43_NPHY_AFECTL_C1, st->afectl[core]);
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_OVER :
++			      B43_NPHY_AFECTL_OVER1, st->afeover[core]);
++	}
++	b43_nphy_papd_set_bbmult(dev, st->bbmult >> 8, st->bbmult & 0xff);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, 0, 0, true, 1);
++}
++
++/*
++ * brcmsmac wlc_phy_a2_nphy(), rev 7+, 2 GHz: one PAPD engine run on @core
++ * at PAD gain @pad; @search is the gain search's short run.
++ */
++static void b43_nphy_papd_cal_run(struct b43_wldev *dev, u8 core, u16 pad,
++				  bool search)
++{
++	struct nphy_txgains g = b43_nphy_get_tx_gains(dev);
++	u8 off = core ^ 1;
++	u8 m[2];
++	u16 gain;
++	u32 zero = 0;
++	int i;
++
++	gain = (g.tx_lpf[core] << 15) | (g.txgm[core] << 12) |
++	       (g.pga[core] << 8) | (pad << 3) | g.ipa[core];
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_TX_GAIN,
++					     gain, 1 << core, false);
++	m[core] = b43_is_40mhz(dev) ? 45 : 64;
++	m[off] = 0;
++	b43_nphy_papd_set_bbmult(dev, m[0], m[1]);
++	/* wl on rev 17: the core the PAPD engine works on */
++	b43_phy_write(dev, B43_PHY_N(0x35A), core);
++
++	b43_phy_set(dev, B43_NPHY_PAPD_EN(core), 0x1);
++	b43_phy_mask(dev, B43_NPHY_PAPD_EN(off), ~0x1);
++	b43_phy_set(dev, B43_NPHY_PAPD_SHIFTS(core), 0x2000);
++	b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(off), ~0x2000);
++	b43_phy_write(dev, B43_NPHY_PAPD_CAL_SETTLE, 0x80);
++	b43_phy_write(dev, B43_NPHY_PAPD_CAL_CORRELATE, 0x100);
++	b43_phy_maskset(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x0007, 0x3);
++	b43_phy_write(dev, B43_PHY_N(0x358), 0);	/* wl on rev 17 */
++	b43_phy_maskset(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x0070, 11 << 4);
++	b43_phy_maskset(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x0700, 11 << 8);
++	/* wl on rev 13: 0x10 in the gain search, 0x20 in the full run */
++	b43_phy_write(dev, B43_NPHY_PAPD_CAL_CORR_SHIFT, search ? 0x10 : 0x20);
++	b43_phy_maskset(dev, B43_NPHY_PAPD_CAL_YREF, ~0x003f, 25);
++	b43_phy_maskset(dev, B43_NPHY_PAPD_CAL_ADDRESS, ~0x003f,
++			search ? 55 : 25);
++	b43_phy_maskset(dev, B43_NPHY_PAPD_CAL_ADDRESS, ~0x3f00, 63 << 8);
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 1, core ? 2 : 1, false, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, core ? 1 : 2, false, 0);
++	b43_phy_write(dev, B43_NPHY_PAPD_CAL_START, 1);
++	for (i = 0; i < 10000 && b43_phy_read(dev, B43_NPHY_PAPD_CAL_START);
++	     i++)
++		udelay(10);
++	if (i == 10000)
++		b43dbg(dev->wl, "PAPD calibration of core %u timed out\n",
++		       core);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0x3, false, 0);
++	b43_ntab_write(dev, B43_NTAB32(B43_NPHY_PAPD_EPS_TBL(core), 25), zero);
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_TX_GAIN,
++					     gain, 1 << core, true);
++}
++
++/*
++ * brcmsmac wlc_phy_a3_nphy(): lower the PAD gain until the last epsilon
++ * stops clipping. wl on rev 13 starts at code 14 and steps by one.
++ */
++static u16 b43_nphy_papd_gain_search(struct b43_wldev *dev, u8 core)
++{
++	int pad = 14, i;
++	bool clip, prev = false;
++
++	for (i = 0; i < 20; i++) {
++		s32 re, im;
++		u32 eps;
++
++		b43_nphy_papd_cal_run(dev, core, pad, true);
++		eps = b43_ntab_read(dev,
++				    B43_NTAB32(B43_NPHY_PAPD_EPS_TBL(core), 63));
++		b43_nphy_papd_decode_eps(eps, &re, &im);
++		clip = re == 4095 || re == -4096 || im == 4095 || im == -4096;
++		if (i && clip != prev) {
++			if (!clip)
++				pad++;
++			break;
++		}
++		pad += clip ? -1 : 1;
++		if (pad < 1 || pad > 14) {
++			pad = clamp(pad, 1, 14);
++			break;
++		}
++		prev = clip;
++	}
++	return pad;
++}
++
++/*
++ * The epsilon table offset after the calibration, by the PAD gain found:
++ * wl 5.110's wlc_phy_txpwr_papd_cal_run() on radio 2057 rev 13 at 2.4 GHz,
++ * -31 + ~delta / 2 with delta from the PAD gain delta table (brcmsmac's
++ * -60 + 27 + eps_offset - (delta + 1) / 2 with an eps_offset of 2). This gives
++ * wl's -1 for code 7 and -4 for code 8 seen on the RT-N12 D1. Returns false
++ * when the gain search never clipped (code 14, the start: nothing measured).
++ */
++static bool b43_nphy_papd_eps_offset(struct b43_wldev *dev, u16 pad,
++				     s16 *offset)
++{
++	const s16 *delta = b43_ntab_get_rf_pwr_offset_table(dev);
++
++	if (!delta || pad >= 14)
++		return false;
++	*offset = -31 + (~(s32)delta[pad]) / 2;
++	return true;
++}
++
++/* brcmsmac wlc_phy_a4() for radio 2057 rev 13. MAC suspended by the caller. */
++static void b43_nphy_papd_cal_rev13(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	struct b43_phy_n *nphy = phy->n;
++	struct b43_nphy_papd_state st;
++	bool pwrctl = nphy->txpwrctrl;
++	u16 pad[2], r1;
++	s16 offset[2];
++	bool ok = true;
++	u8 core;
++	int i;
++
++	if (!modparam_papd || phy->radio_ver != 0x2057 ||
++	    phy->radio_rev != 13 ||
++	    b43_current_band(dev->wl) != NL80211_BAND_2GHZ)
++		return;
++
++	b43_nphy_stay_in_carrier_search(dev, true);
++	b43_nphy_tx_power_ctrl(dev, false);
++
++	for (core = 0; core < 2; core++)
++		b43_ntab_write_bulk(dev, B43_NTAB32(B43_NPHY_PAPD_SCAL_TBL(core), 0),
++				    ARRAY_SIZE(b43_nphy_papd_scaltbl),
++				    b43_nphy_papd_scaltbl);
++	r1 = b43_phy_read(dev, B43_PHY_N(0x001));
++	b43_phy_mask(dev, B43_PHY_N(0x001), ~0x8000);
++	for (core = 0; core < 2; core++)
++		for (i = 0; i < 64; i++)
++			b43_ntab_write(dev,
++				B43_NTAB32(B43_NPHY_PAPD_EPS_TBL(core), i), 0);
++
++	/* brcmsmac wlc_phy_ipa_restore_tx_digi_filts_nphy(), 20 MHz */
++	b43_nphy_pa_set_tx_dig_filter(dev, b43_is_40mhz(dev) ? 0x195 : 0x186,
++				      tbl_tx_filter_coef_rev4[b43_is_40mhz(dev) ? 4 : 3]);
++
++	st.bbmult = b43_ntab_read(dev, B43_NTAB16(15, 87));
++	for (core = 0; core < 2; core++) {
++		b43_nphy_papd_cal_setup(dev, &st, core);
++		pad[core] = b43_nphy_papd_gain_search(dev, core);
++		b43_nphy_papd_cal_run(dev, core, pad[core], false);
++		b43_nphy_papd_cal_cleanup(dev, &st);
++	}
++
++	for (core = 0; core < 2; core++)
++		ok &= b43_nphy_papd_eps_offset(dev, pad[core], &offset[core]);
++	if (ok) {
++		for (core = 0; core < 2; core++) {
++			b43_phy_maskset(dev, B43_NPHY_PAPD_EPS_ADJ(core), 0x007f,
++					(offset[core] & 0x1ff) << 7);
++			nphy->papd_epsilon_offset[core] = offset[core];
++			b43_phy_set(dev, B43_NPHY_PAPD_EN(core), 0x1);
++			b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x2000);
++		}
++	} else {
++		/* nothing measured: compensation off */
++		for (core = 0; core < 2; core++) {
++			b43_phy_mask(dev, B43_NPHY_PAPD_EN(core), ~0x1);
++			b43_phy_mask(dev, B43_NPHY_PAPD_SHIFTS(core), ~0x2000);
++		}
++	}
++	if (ok)
++		b43dbg(dev->wl, "PAPD: PAD gains %u/%u, offsets %d/%d, on\n",
++		       pad[0], pad[1], offset[0], offset[1]);
++	else
++		b43dbg(dev->wl, "PAPD: PAD gains %u/%u, off (nothing measured)\n",
++		       pad[0], pad[1]);
++
++	b43_phy_write(dev, B43_PHY_N(0x001), r1);
++	b43_nphy_int_pa_set_tx_dig_filters(dev);
++	b43_nphy_tx_power_ctrl(dev, pwrctl);
++	b43_nphy_stay_in_carrier_search(dev, false);
++}
++
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxCalPhySetup */
+ static void b43_nphy_tx_cal_phy_setup(struct b43_wldev *dev)
+ {
+@@ -5128,6 +5777,10 @@
+ 
+ 	regs[0] = b43_phy_read(dev, B43_NPHY_AFECTL_C1);
+ 	regs[1] = b43_phy_read(dev, B43_NPHY_AFECTL_C2);
++	/* 0x2ff before the T/R switch override changes it, for the cleanup */
++	if (phy->rev >= 7 && phy->rev < 19)
++		regs[13] = b43_phy_read(dev, 0x2ff);
++
+ 	if (dev->phy.rev >= 3) {
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C1, 0xF0FF, 0x0A00);
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C2, 0xF0FF, 0x0A00);
+@@ -5161,7 +5814,9 @@
+ 			b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA,
+ 						      0, 3);
+ 		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 1);
+-		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 8, 2);
++		/* radio 2057 rev 13: wl 5.110 sets 2 on core 1 too */
++		b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW,
++			phy->radio_ver == 0x2057 && phy->radio_rev == 13 ? 2 : 8, 2);
+ 
+ 		regs[9] = b43_phy_read(dev, B43_NPHY_PAPD_EN0);
+ 		regs[10] = b43_phy_read(dev, B43_NPHY_PAPD_EN1);
+@@ -5537,9 +6192,11 @@
+ 			}
+ 
+ 			b43_phy_write(dev, B43_NPHY_IQLOCAL_CMD, cmd);
++			/* wait for the command to finish: 0xC000 is busy, as in
++			 * brcmsmac (this broke out as soon as it was set) */
+ 			for (i = 0; i < 2000; i++) {
+ 				tmp = b43_phy_read(dev, B43_NPHY_IQLOCAL_CMD);
+-				if (tmp & 0xC000)
++				if (!(tmp & 0xC000))
+ 					break;
+ 				udelay(10);
+ 			}
+@@ -5559,8 +6216,10 @@
+ 		last = (dev->phy.rev < 3) ? 6 : 7;
+ 
+ 		if (!mphase || nphy->mphase_cal_phase_id == last) {
+-			b43_ntab_write_bulk(dev, B43_NTAB16(15, 96), 4, buffer);
+-			b43_ntab_read_bulk(dev, B43_NTAB16(15, 80), 4, buffer);
++			/* the best coefficients to the active ones, as wl and
++			 * brcmsmac: read at 96, write at 80 (this was reversed) */
++			b43_ntab_read_bulk(dev, B43_NTAB16(15, 96), 4, buffer);
++			b43_ntab_write_bulk(dev, B43_NTAB16(15, 80), 4, buffer);
+ 			if (dev->phy.rev < 3) {
+ 				buffer[0] = 0;
+ 				buffer[1] = 0;
+@@ -5599,6 +6258,8 @@
+ 
+ 	b43_nphy_tx_cal_phy_cleanup(dev);
+ 	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, save);
++	if (dev->phy.rev >= 7 && dev->phy.rev < 19)
++		b43_nphy_tx_cal_radio_cleanup_rev7(dev);
+ 
+ 	if (dev->phy.rev < 2 && (!mphase || nphy->mphase_cal_phase_id == last))
+ 		b43_nphy_tx_iq_workaround(dev);
+@@ -5827,9 +6488,328 @@
+ 	return ret;
+ }
+ 
++
++/*
++ * RX I/Q calibration of rev 7+ N-PHYs with radio 2057, ported from brcmsmac
++ * (wlc_phy_cal_rxiq_nphy_rev3() and its PHY setup, radio setup and gain
++ * search, rev 7 paths; RC calibration is rev < 7 only).
++ */
++#define B43_NPHY_RXCAL_TONEAMP		181
++#define B43_NPHY_RXCAL_TONEFREQ_20MHZ	2000
++#define B43_NPHY_RXCAL_TONEFREQ_40MHZ	4000
++
++struct b43_nphy_rxcal_gain {
++	u16 lpf_biq1, lpf_biq0, lna2, lna1;
++	s8 txpwrindex;
++};
++
++/* brcmsmac's nphy_ipa_rxcal_gaintbl_2GHz_rev7 */
++static const struct b43_nphy_rxcal_gain b43_nphy_rxcal_gaintbl_2g_rev7[] = {
++	{ 0, 0, 0, 0, 10 }, { 0, 0, 1, 0, 10 }, { 0, 1, 2, 0, 10 },
++	{ 0, 1, 3, 0, 10 }, { 0, 4, 3, 0, 10 }, { 0, 6, 3, 0, 10 },
++};
++
++struct b43_nphy_rxcal_save {
++	u16 phy[16];
++	u16 radio[4];
++	bool txidx_set[2];
++	u16 afe_over[2], dacgain[2], radgain[2], m1m2;
++};
++
++/* TX gain of the power control table's entry @idx on @core (brcmsmac's
++ * wlc_phy_txpwr_index_nphy() without the calibration restore), saved first */
++static void b43_nphy_rxcal_txpwr_index(struct b43_wldev *dev, u8 core, u8 idx,
++				       struct b43_nphy_rxcal_save *sv)
++{
++	u32 txgain = b43_ntab_read(dev, B43_NTAB32(26 + core, 192 + idx));
++	u16 m1m2, reg_over = core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1;
++	u16 reg_dac = core ? B43_NPHY_AFECTL_DACGAIN2 : B43_NPHY_AFECTL_DACGAIN1;
++	u16 rad_gain = (txgain >> 16) & 0x1ffff;
++	u8 bbmult = txgain & 0xff;
++
++	if (!sv->txidx_set[core]) {
++		sv->afe_over[core] = b43_phy_read(dev, reg_over);
++		sv->dacgain[core] = b43_phy_read(dev, reg_dac);
++		sv->radgain[core] = b43_ntab_read(dev, B43_NTAB16(7, 0x110 + core));
++		if (!sv->txidx_set[!core])
++			sv->m1m2 = b43_ntab_read(dev, B43_NTAB16(15, 87));
++		sv->txidx_set[core] = true;
++	}
++	b43_phy_set(dev, reg_over, 0x0100);
++	b43_phy_write(dev, reg_dac, (txgain >> 8) & 0x3f);
++	b43_ntab_write(dev, B43_NTAB16(7, 0x110 + core), rad_gain);
++	m1m2 = b43_ntab_read(dev, B43_NTAB16(15, 87));
++	m1m2 &= core ? 0xff00 : 0x00ff;
++	m1m2 |= core ? bbmult : bbmult << 8;
++	b43_ntab_write(dev, B43_NTAB16(15, 87), m1m2);
++}
++
++static void b43_nphy_rxcal_txpwr_restore(struct b43_wldev *dev,
++					 struct b43_nphy_rxcal_save *sv)
++{
++	int core;
++
++	for (core = 0; core < 2; core++) {
++		if (!sv->txidx_set[core])
++			continue;
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1,
++			      sv->afe_over[core]);
++		b43_phy_write(dev, core ? B43_NPHY_AFECTL_DACGAIN2 :
++			      B43_NPHY_AFECTL_DACGAIN1, sv->dacgain[core]);
++		b43_ntab_write(dev, B43_NTAB16(7, 0x110 + core), sv->radgain[core]);
++	}
++	if (sv->txidx_set[0] || sv->txidx_set[1])
++		b43_ntab_write(dev, B43_NTAB16(15, 87), sv->m1m2);
++	sv->txidx_set[0] = sv->txidx_set[1] = false;
++}
++
++static const u16 b43_nphy_rxcal_phy_regs_rev7[] = {
++	0x0a2, 0x091, 0x092, 0x07a, 0x07d, 0x0e7, 0x0ec,
++	0x342, 0x343, 0x346, 0x347, 0x297, 0x29b,
++	0x2ff,	/* the T/R switch override bits */
++};
++
++static void b43_nphy_rxcal_phy_setup_rev7(struct b43_wldev *dev, u8 rx_core,
++					  struct b43_nphy_rxcal_save *sv)
++{
++	u16 afe_c = rx_core ? B43_NPHY_AFECTL_C2 : B43_NPHY_AFECTL_C1;
++	u16 afe_over = rx_core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1;
++	u8 tx_core = rx_core;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(b43_nphy_rxcal_phy_regs_rev7); i++)
++		sv->phy[i] = b43_phy_read(dev, b43_nphy_rxcal_phy_regs_rev7[i]);
++	sv->phy[14] = b43_phy_read(dev, afe_c);
++	sv->phy[15] = b43_phy_read(dev, afe_over);
++
++	b43_phy_mask(dev, 0x297, ~0x0001);
++	b43_phy_mask(dev, 0x29b, ~0x0001);
++
++	b43_phy_maskset(dev, B43_NPHY_RFSEQCA, 0xfff0, 1 << tx_core);
++	b43_phy_maskset(dev, B43_NPHY_RFSEQCA, 0x0fff, (1 << (1 - rx_core)) << 12);
++
++	b43_phy_mask(dev, afe_c, ~0x0004);
++	b43_phy_set(dev, afe_over, 0x0004);
++
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 0, false, 0);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x200, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x400, 1, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1, 1, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x2, 1, 0, false, 2);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x800, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, b43_is_40mhz(dev) ? 2 : 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x80, 0, 0, false, 1);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x20, 0, 0, false, 1);
++
++	b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RX2TX);
++
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 0x1, rx_core + 1);
++}
++
++static void b43_nphy_rxcal_phy_cleanup_rev7(struct b43_wldev *dev, u8 rx_core,
++					    struct b43_nphy_rxcal_save *sv)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(b43_nphy_rxcal_phy_regs_rev7); i++)
++		b43_phy_write(dev, b43_nphy_rxcal_phy_regs_rev7[i], sv->phy[i]);
++	b43_phy_write(dev, rx_core ? B43_NPHY_AFECTL_C2 : B43_NPHY_AFECTL_C1, sv->phy[14]);
++	b43_phy_write(dev, rx_core ? B43_NPHY_AFECTL_OVER : B43_NPHY_AFECTL_OVER1,
++		      sv->phy[15]);
++}
++
++/* the TX-RX coupler of radio 2057 at 2.4 GHz */
++static void b43_nphy_rxcal_radio_setup_rev7(struct b43_wldev *dev, u8 rx_core,
++					    struct b43_nphy_rxcal_save *sv)
++{
++
++	sv->radio[0] = b43_radio_read(dev, R2057_TX0_TXRXCOUPLE_2G_PWRUP);
++	sv->radio[1] = b43_radio_read(dev, R2057_TX0_TXRXCOUPLE_2G_ATTEN);
++	sv->radio[2] = b43_radio_read(dev, R2057_TX1_TXRXCOUPLE_2G_PWRUP);
++	sv->radio[3] = b43_radio_read(dev, R2057_TX1_TXRXCOUPLE_2G_ATTEN);
++
++	/* as brcmsmac, and as wl 5.110 on radio rev 13 */
++	b43_radio_write(dev, rx_core ? R2057_TX1_TXRXCOUPLE_2G_PWRUP :
++			R2057_TX0_TXRXCOUPLE_2G_PWRUP, 0x3);
++	b43_radio_write(dev, rx_core ? R2057_TX1_TXRXCOUPLE_2G_ATTEN :
++			R2057_TX0_TXRXCOUPLE_2G_ATTEN, 0x7f);
++}
++
++static void b43_nphy_rxcal_radio_cleanup_rev7(struct b43_wldev *dev,
++					      struct b43_nphy_rxcal_save *sv)
++{
++	b43_radio_write(dev, R2057_TX0_TXRXCOUPLE_2G_PWRUP, sv->radio[0]);
++	b43_radio_write(dev, R2057_TX0_TXRXCOUPLE_2G_ATTEN, sv->radio[1]);
++	b43_radio_write(dev, R2057_TX1_TXRXCOUPLE_2G_PWRUP, sv->radio[2]);
++	b43_radio_write(dev, R2057_TX1_TXRXCOUPLE_2G_ATTEN, sv->radio[3]);
++}
++
++static void b43_nphy_rxcal_set_rxgain(struct b43_wldev *dev,
++				      const struct b43_nphy_rxcal_gain *g,
++				      u16 lpf_biq1)
++{
++	const u16 mix_tia_gain = 3;
++
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_RX_GAIN,
++		(lpf_biq1 << 12) | (g->lpf_biq0 << 8) | (mix_tia_gain << 4) |
++		(g->lna2 << 2) | g->lna1, 0x3, false);
++}
++
++/* brcmsmac's wlc_phy_rxcal_gainctrl_nphy_rev5(), rev 7 at 2.4 GHz */
++static void b43_nphy_rxcal_gainctrl_rev7(struct b43_wldev *dev, u8 rx_core,
++					 struct b43_nphy_rxcal_save *sv)
++{
++	const struct b43_nphy_rxcal_gain *tbl = b43_nphy_rxcal_gaintbl_2g_rev7;
++	const int max_idx = ARRAY_SIZE(b43_nphy_rxcal_gaintbl_2g_rev7) - 1;
++	const u32 thresh_pwr = 10000;
++	const u16 num_samps = 1024;
++	struct b43_phy_n_iq_comp save_comp, zero_comp = { };
++	struct nphy_iq_est est;
++	u32 i_pwr, q_pwr, curr_pwr, optim_pwr = 0, prev_pwr = 0;
++	int curr = 3, prev = 0, optim = 0, dirn = 0;	/* 0 init, 1 up, 2 down */
++	bool done = false;
++	int fine, delta;
++	u16 lpf_biq1;
++	u8 tx_core = rx_core;
++
++	b43_nphy_rx_iq_coeffs(dev, false, &save_comp);
++	b43_nphy_rx_iq_coeffs(dev, true, &zero_comp);
++
++	do {
++		b43_nphy_rxcal_set_rxgain(dev, &tbl[curr], tbl[curr].lpf_biq1);
++		b43_nphy_rxcal_txpwr_index(dev, tx_core, tbl[curr].txpwrindex, sv);
++		b43_nphy_tx_tone(dev, b43_is_40mhz(dev) ?
++				 B43_NPHY_RXCAL_TONEFREQ_40MHZ :
++				 B43_NPHY_RXCAL_TONEFREQ_20MHZ,
++				 B43_NPHY_RXCAL_TONEAMP, false, false, false);
++		b43_nphy_rx_iq_est(dev, &est, num_samps, 32, false);
++		i_pwr = ((rx_core ? est.i1_pwr : est.i0_pwr) + num_samps / 2) / num_samps;
++		q_pwr = ((rx_core ? est.q1_pwr : est.q0_pwr) + num_samps / 2) / num_samps;
++		curr_pwr = i_pwr + q_pwr;
++
++		switch (dirn) {
++		case 0:
++			prev = curr;
++			if (curr_pwr > thresh_pwr) {
++				dirn = 2;
++				curr--;
++			} else {
++				dirn = 1;
++				curr++;
++			}
++			break;
++		case 1:
++			if (curr_pwr > thresh_pwr) {
++				done = true;
++				optim_pwr = prev_pwr;
++				optim = prev;
++			} else {
++				prev = curr;
++				curr++;
++			}
++			break;
++		case 2:
++			if (curr_pwr > thresh_pwr) {
++				prev = curr;
++				curr--;
++			} else {
++				done = true;
++				optim_pwr = curr_pwr;
++				optim = curr;
++			}
++			break;
++		}
++		if (!done && (curr < 0 || curr > max_idx)) {
++			done = true;
++			optim_pwr = curr_pwr;
++			optim = prev;
++		} else {
++			prev_pwr = curr_pwr;
++		}
++		b43_nphy_stop_playback(dev);
++	} while (!done);
++
++	/* fine gain: the LPF biquad 1 brings the tone to 2^13 */
++	delta = 13 - (optim_pwr ? fls(optim_pwr) : 0);
++	fine = (int)tbl[optim].lpf_biq1 + delta;
++	if (fine + (int)tbl[optim].lpf_biq0 > 10)
++		lpf_biq1 = 10 - tbl[optim].lpf_biq0;
++	else
++		lpf_biq1 = max(fine, 0);
++	b43_nphy_rxcal_set_rxgain(dev, &tbl[optim], lpf_biq1);
++	b43dbg(dev->wl, "RX cal core %u: gain index %d, power %u, LPF biq1 %u\n",
++	       rx_core, optim, optim_pwr, lpf_biq1);
++
++	b43_nphy_rx_iq_coeffs(dev, true, &save_comp);
++}
++
++static int b43_nphy_rev7_cal_rx_iq(struct b43_wldev *dev,
++				   struct nphy_txgains target)
++{
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct b43_nphy_rxcal_save sv = { };
++	struct nphy_iqcal_params params[2];
++	u16 bbcfg, gain_save[2], cal_gain[2];
++	u8 rxcore_state, core;
++	bool avoid = nphy->hang_avoid;
++
++	if (b43_current_band(dev->wl) != NL80211_BAND_2GHZ)
++		return -EOPNOTSUPP;
++
++	bbcfg = b43_phy_read(dev, B43_NPHY_BBCFG);
++	b43_phy_mask(dev, B43_NPHY_BBCFG, 0x7fff);
++	b43_nphy_stay_in_carrier_search(dev, true);
++	nphy->hang_avoid = false;
++
++	b43_ntab_read_bulk(dev, B43_NTAB16(7, 0x110), 2, gain_save);
++	for (core = 0; core < 2; core++) {
++		b43_nphy_iq_cal_gain_params(dev, core, target, &params[core]);
++		cal_gain[core] = params[core].cal_gain;
++	}
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, cal_gain);
++
++	rxcore_state = b43_nphy_get_rx_core_state(dev);
++	for (core = 0; core < 2; core++) {
++		if (!(rxcore_state & (1 << core)))
++			continue;
++		b43_nphy_rxcal_phy_setup_rev7(dev, core, &sv);
++		b43_nphy_rxcal_radio_setup_rev7(dev, core, &sv);
++		b43_nphy_rxcal_gainctrl_rev7(dev, core, &sv);
++		b43_nphy_tx_tone(dev, b43_is_40mhz(dev) ?
++				 B43_NPHY_RXCAL_TONEFREQ_40MHZ :
++				 B43_NPHY_RXCAL_TONEFREQ_20MHZ,
++				 B43_NPHY_RXCAL_TONEAMP, false, false, false);
++		b43_nphy_calc_rx_iq_comp(dev, 1 << core);
++		b43_nphy_stop_playback(dev);
++		b43_nphy_rxcal_txpwr_restore(dev, &sv);
++		b43_nphy_rxcal_radio_cleanup_rev7(dev, &sv);
++		b43_nphy_rxcal_phy_cleanup_rev7(dev, core, &sv);
++		b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RESET2RX);
++	}
++
++	b43_phy_write(dev, B43_NPHY_BBCFG, bbcfg);
++	b43_nphy_reset_cca(dev);
++	b43_nphy_rf_ctl_override_one_to_many(dev, N_RF_CTL_OVER_CMD_RX_GAIN, 0,
++					     0x3, true);
++	b43_nphy_force_rf_sequence(dev, B43_RFSEQ_RESET2RX);
++	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, gain_save);
++
++	nphy->hang_avoid = avoid;
++	b43_nphy_stay_in_carrier_search(dev, false);
++	return 0;
++}
++
+ static int b43_nphy_rev3_cal_rx_iq(struct b43_wldev *dev,
+ 			struct nphy_txgains target, u8 type, bool debug)
+ {
++	struct b43_phy *phy = &dev->phy;
++
++	/* so far only where it was tested: radio 2057 rev 13 */
++	if (phy->rev >= 7 && phy->rev < 19 && phy->radio_ver == 0x2057 &&
++	    phy->radio_rev == 13)
++		return b43_nphy_rev7_cal_rx_iq(dev, target);
+ 	return -1;
+ }
+ 
+@@ -6034,6 +7014,121 @@
+ 	}
+ }
+ 
++
++/*
++ * TX gain pre-calibration of radio 2057 rev 13 (BCM5357/53572, internal PA)
++ * at 2.4 GHz, as wl 5.110.27 runs it on the ASUS RT-N12 D1 before its TX
++ * I/Q-LO calibration (modelled on b43-next's rev 14 ePA one): after an idle
++ * TSSI read, each core plays a tone of amplitude 250 with only its baseband
++ * multiplier on and the TX gain forced to PAD 24, 19, 15, 12, 10 in turn,
++ * stopping once the TSSI over idle drops below the target, and keeps the
++ * closer of the last two. wl reached PAD 10 on both cores. Sets the
++ * multiplier the calibration ladders scale by and returns the gains.
++ */
++#define B43_NPHY_PRECAL13_GAIN(pad)	(0x7000 | ((pad) << 3) | 0x7)
++#define B43_NPHY_PRECAL13_TSSI		20
++#define B43_NPHY_PRECAL13_SAMPS		10
++static struct nphy_txgains b43_nphy_precal_txgain_2057_rev13(struct b43_wldev *dev)
++{
++	static const u8 pads[] = { 24, 19, 15, 12, 10 };
++	static const u8 tbl8_off[4] = { 0x0b, 0x0f, 0x1b, 0x1f };
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct nphy_txgains target = b43_nphy_get_tx_gains(dev);
++	u32 freq = b43_is_40mhz(dev) ? 5000 : 2500;
++	const s32 aim = B43_NPHY_PRECAL13_TSSI * B43_NPHY_PRECAL13_SAMPS;
++	u16 m0m1 = 0x4040, tbl8[4], afe_over[2], rad[2][8], reg2ff;
++	s32 rssi[4], idle[2], delta[ARRAY_SIZE(pads)];
++	u8 core, i, n, pick[2];
++	u32 tmp;
++	int k;
++
++	reg2ff = b43_phy_read(dev, 0x2ff);
++	afe_over[0] = b43_phy_read(dev, B43_NPHY_AFECTL_OVER1);
++	afe_over[1] = b43_phy_read(dev, B43_NPHY_AFECTL_OVER);
++	b43_phy_set(dev, B43_NPHY_AFECTL_OVER1, 0x0100);
++	b43_phy_set(dev, B43_NPHY_AFECTL_OVER, 0x0100);
++	for (k = 0; k < 4; k++)
++		tbl8[k] = b43_ntab_read(dev, B43_NTAB16(8, tbl8_off[k]));
++	for (core = 0; core < 2; core++)
++		for (k = 0; k < 8; k++)
++			rad[core][k] = b43_radio_read(dev, (core ? 0x195 : 0x175) + k);
++
++	b43_nphy_ipa_internal_tssi_setup(dev);
++	b43_radio_write(dev, 0x17b, 0x11);
++	b43_radio_write(dev, 0x19b, 0x11);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x0b), 0x01a9);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x1b), 0x01a9);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x0f), 0x0002);
++	b43_ntab_write(dev, B43_NTAB16(8, 0x1f), 0x0002);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_OFF, 0, 3);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_PA, 0, 3);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, false, 0);
++	b43_nphy_rf_ctl_intc_override(dev, N_INTC_OVERRIDE_TRSW, 2, 3);
++
++	/* idle TSSI: no tone, no gain forced */
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1000, 0, 3, false, 0);
++	b43_nphy_stop_playback(dev);
++	b43_nphy_tx_tone(dev, 4000, 0, false, false, false);
++	udelay(20);
++	tmp = b43_nphy_poll_rssi(dev, N_RSSI_TSSI_2G, rssi, 1);
++	b43_nphy_stop_playback(dev);
++	idle[0] = (s8)(tmp >> 24);
++	idle[1] = (s8)(tmp >> 8);
++
++	for (core = 0; core < 2; core++) {
++		for (n = 0; n < ARRAY_SIZE(pads); n++) {
++			u16 mult = core ? m0m1 & 0x00ff : m0m1 & 0xff00;
++
++			b43_nphy_tx_tone(dev, freq, 250, false, false, false);
++			b43_ntab_write(dev, B43_NTAB16(15, 87), mult);
++			b43_ntab_write(dev, B43_NTAB16(15, 95), mult);
++			b43_nphy_rf_ctl_override_rev7(dev, 0x1000,
++				B43_NPHY_PRECAL13_GAIN(pads[n]), 3, false, 0);
++			udelay(50);
++			b43_nphy_poll_rssi(dev, N_RSSI_TSSI_2G, rssi,
++					   B43_NPHY_PRECAL13_SAMPS);
++			nphy->bb_mult_save = 0;
++			b43_nphy_stop_playback(dev);
++			delta[n] = rssi[core ? 2 : 0] -
++				   B43_NPHY_PRECAL13_SAMPS * idle[core];
++			if (delta[n] < aim)
++				break;
++		}
++		if (n == ARRAY_SIZE(pads))
++			n--;
++		i = n;
++		if (n && abs(delta[n - 1] - aim) <= abs(delta[n] - aim))
++			i = n - 1;
++		pick[core] = pads[i];
++		b43dbg(dev->wl, "TX gain precal core %u: idle %d, PAD %u (delta %d at PAD %u, %d at PAD %u)\n",
++		       core, idle[core], pick[core], delta[0], pads[0], delta[n], pads[n]);
++	}
++
++	b43_nphy_rf_ctl_override_rev7(dev, 0x1000, 0, 3, true, 0);
++	b43_ntab_write(dev, B43_NTAB16(15, 87), m0m1);
++	b43_ntab_write(dev, B43_NTAB16(15, 95), m0m1);
++	b43_phy_write(dev, B43_NPHY_RFCTL_INTC1, 0);
++	b43_phy_write(dev, B43_NPHY_RFCTL_INTC2, 0);
++	b43_phy_write(dev, 0x2ff, reg2ff);
++	b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3, true, 0);
++	for (core = 0; core < 2; core++)
++		for (k = 0; k < 8; k++)
++			b43_radio_write(dev, (core ? 0x195 : 0x175) + k, rad[core][k]);
++	for (k = 0; k < 4; k++)
++		b43_ntab_write(dev, B43_NTAB16(8, tbl8_off[k]), tbl8[k]);
++	b43_phy_write(dev, B43_NPHY_AFECTL_OVER1, afe_over[0]);
++	b43_phy_write(dev, B43_NPHY_AFECTL_OVER, afe_over[1]);
++
++	nphy->txcal_bbmult = m0m1;
++	for (core = 0; core < 2; core++) {
++		target.txgm[core] = 7;
++		target.pga[core] = 0;
++		target.pad[core] = pick[core];
++		target.ipa[core] = 7;
++	}
++	return target;
++}
++
+ /* http://bcm-v4.sipsolutions.net/802.11/PHY/Init/N */
+ static int b43_phy_initn(struct b43_wldev *dev)
+ {
+@@ -6048,6 +7143,7 @@
+ 
+ 	u16 clip[2];
+ 	bool do_cal = false;
++	bool rxcal_ok = false;
+ 
+ 	if ((dev->phy.rev >= 3) &&
+ 	   (sprom->boardflags_lo & B43_BFL_EXTLNA) &&
+@@ -6214,7 +7310,8 @@
+ 
+ 			if (nphy->antsel_type == 2)
+ 				b43_nphy_superswitch_init(dev, true);
+-			if (nphy->perical != 2) {
++			if (nphy->perical != 2 ||
++			    (phy->radio_ver == 0x2057 && phy->radio_rev == 13)) {
+ 				b43_nphy_rssi_cal(dev);
+ 				if (phy->rev >= 3) {
+ 					nphy->cal_orig_pwr_idx[0] =
+@@ -6223,10 +7320,16 @@
+ 					    nphy->txpwrindex[1].index_internal;
+ 					/* TODO N PHY Pre Calibrate TX Gain */
+ 					target = b43_nphy_get_tx_gains(dev);
++					if (phy->radio_ver == 0x2057 && phy->radio_rev == 13)
++						target = b43_nphy_precal_txgain_2057_rev13(dev);
+ 				}
+-				if (!b43_nphy_cal_tx_iq_lo(dev, target, true, false))
+-					if (b43_nphy_cal_rx_iq(dev, target, 2, 0) == 0)
++				if (!b43_nphy_cal_tx_iq_lo(dev, target, true, false)) {
++					b43_nphy_papd_cal_rev13(dev);
++					if (b43_nphy_cal_rx_iq(dev, target, 2, 0) == 0) {
++						rxcal_ok = true;
+ 						b43_nphy_save_cal(dev);
++					}
++				}
+ 			} else if (nphy->mphase_cal_phase_id == 0)
+ 				;/* N PHY Periodic Calibration with arg 3 */
+ 		} else {
+@@ -6236,6 +7339,41 @@
+ 
+ 	b43_nphy_tx_pwr_ctrl_coef_setup(dev);
+ 	b43_nphy_tx_power_ctrl(dev, tx_pwr_state);
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13) {
++		/*
++		 * Radio 2057 rev 13: the RSSI calibration results of wl 5.110 on
++		 * the ASUS RT-N12 D1. b43's RSSI calibration leaves its defaults
++		 * on this radio; until it does more, use these.
++		 */
++		static const u16 rssi_regs[][2] = {
++			{ 0x19b, 0x004c }, { 0x19c, 0x0000 }, { 0x19d, 0x0000 },
++			{ 0x19e, 0x0026 }, { 0x19f, 0x0018 }, { 0x1a0, 0x0004 },
++			{ 0x1a1, 0x004c }, { 0x1a2, 0xffae }, { 0x1a3, 0x004c },
++			{ 0x1a4, 0x003e }, { 0x1a5, 0x003e }, { 0x1a6, 0x0000 },
++			{ 0x1aa, 0x003e }, { 0x1ab, 0x003e }, { 0x1ac, 0x0001 },
++			{ 0x1ae, 0x0000 }, { 0x1b0, 0x003e }, { 0x1b1, 0x003e },
++			{ 0x1b2, 0x0000 }, { 0x1b6, 0x003e }, { 0x1b7, 0x003e },
++			{ 0x1b8, 0x003f },
++		};
++		int k;
++
++		for (k = 0; k < ARRAY_SIZE(rssi_regs); k++)
++			b43_phy_write(dev, rssi_regs[k][0], rssi_regs[k][1]);
++	}
++	if (phy->radio_ver == 0x2057 && phy->radio_rev == 13 && rxcal_ok) {
++		struct b43_phy_n_iq_comp c;
++
++		b43_nphy_rx_iq_coeffs(dev, false, &c);
++		b43dbg(dev->wl, "RX I/Q comp: %04x %04x %04x %04x\n",
++		       (u16)c.a0, (u16)c.b0, (u16)c.a1, (u16)c.b1);
++	} else if (phy->radio_ver == 0x2057 && phy->radio_rev == 13) {
++		/* the RX I/Q compensation wl 5.110 calibrates on the RT-N12 D1,
++		 * if the RX I/Q calibration did not run */
++		b43_phy_write(dev, B43_NPHY_C1_RXIQ_COMPA0, 0x007c);
++		b43_phy_write(dev, B43_NPHY_C1_RXIQ_COMPB0, 0x000d);
++		b43_phy_write(dev, B43_NPHY_C2_RXIQ_COMPA1, 0x03f8);
++		b43_phy_write(dev, B43_NPHY_C2_RXIQ_COMPB1, 0x000f);
++	}
+ 	b43_phy_write(dev, B43_NPHY_TXMACIF_HOLDOFF, 0x0015);
+ 	b43_phy_write(dev, B43_NPHY_TXMACDELAY, 0x0320);
+ 	if (phy->rev >= 3 && phy->rev <= 6)
+@@ -6432,11 +7570,13 @@
+ 		; /* TODO: BMAC BW Set (channel_type) */
+ #endif
+ 
+-	if (channel_type == NL80211_CHAN_HT40PLUS) {
++	/* The control channel's half: the upper one for HT40- (brcmsmac:
++	 * CHSPEC_SB_UPPER sets BAND_SEL_UP20 and PRIM_SEL_UP20) */
++	if (channel_type == NL80211_CHAN_HT40MINUS) {
+ 		b43_phy_set(dev, B43_NPHY_RXCTL, B43_NPHY_RXCTL_BSELU20);
+ 		if (phy->rev >= 7)
+ 			b43_phy_set(dev, 0x310, 0x8000);
+-	} else if (channel_type == NL80211_CHAN_HT40MINUS) {
++	} else if (channel_type == NL80211_CHAN_HT40PLUS) {
+ 		b43_phy_mask(dev, B43_NPHY_RXCTL, ~B43_NPHY_RXCTL_BSELU20);
+ 		if (phy->rev >= 7)
+ 			b43_phy_mask(dev, 0x310, (u16)~0x8000);
+@@ -6685,12 +7825,56 @@
+ 	}
+ }
+ 
++/*
++ * Radio 2057 rev 13: calibrate TX again after a channel change, as wl does
++ * (its I/Q coefficients differ between channels 1 and 6). Not during scans.
++ */
++static void b43_nphy_rev13_recal(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	struct b43_phy_n *nphy = phy->n;
++	struct nphy_txgains target;
++	bool pwrctl = nphy->txpwrctrl;
++	u16 c[4];
++
++	if (phy->radio_ver != 0x2057 || phy->radio_rev != 13 ||
++	    (dev->wl->hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) ||
++	    (nphy->txiqlocal_chanspec.center_freq == phy->chandef->chan->center_freq &&
++	     (nphy->txiqlocal_chanspec.channel_type == NL80211_CHAN_HT40PLUS ||
++	      nphy->txiqlocal_chanspec.channel_type == NL80211_CHAN_HT40MINUS) ==
++	     b43_is_40mhz(dev)))
++		return;
++
++	b43_nphy_tx_power_ctrl(dev, false);
++	target = b43_nphy_precal_txgain_2057_rev13(dev);
++	if (!b43_nphy_cal_tx_iq_lo(dev, target, true, false))
++		b43_nphy_papd_cal_rev13(dev);
++	b43_nphy_cal_rx_iq(dev, target, 2, 0);
++	b43_nphy_tx_pwr_ctrl_coef_setup(dev);
++	b43_nphy_tx_power_ctrl(dev, pwrctl);
++	b43_ntab_read_bulk(dev, B43_NTAB16(15, 80), 4, c);
++	b43dbg(dev->wl, "TX recalibrated on %u MHz: %04x %04x %04x %04x\n",
++	       phy->chandef->chan->center_freq, c[0], c[1], c[2], c[3]);
++}
++
+ static int b43_nphy_op_switch_channel(struct b43_wldev *dev,
+ 				      unsigned int new_channel)
+ {
+ 	struct ieee80211_channel *channel = dev->wl->hw->conf.chandef.chan;
+ 	enum nl80211_channel_type channel_type =
+ 		cfg80211_get_chandef_type(&dev->wl->hw->conf.chandef);
++	int err;
++
++	/* 40 MHz: tune the radio and the PHY to the centre channel (the
++	 * PHY's channel from here on, as in wl's chanspec) */
++	if (dev->phy.chandef && b43_is_40mhz(dev)) {
++		struct ieee80211_channel *c = ieee80211_get_channel(
++			dev->wl->hw->wiphy, dev->phy.chandef->center_freq1);
++
++		if (!c)
++			return -EINVAL;
++		channel = c;
++	}
+ 
+ 	if (b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
+ 		if ((new_channel < 1) || (new_channel > 14))
+@@ -6700,7 +7884,10 @@
+ 			return -EINVAL;
+ 	}
+ 
+-	return b43_nphy_set_channel(dev, channel, channel_type);
++	err = b43_nphy_set_channel(dev, channel, channel_type);
++	if (!err)
++		b43_nphy_rev13_recal(dev);
++	return err;
+ }
+ 
+ static unsigned int b43_nphy_op_get_default_chan(struct b43_wldev *dev)
+diff -urN a/drivers/net/wireless/broadcom/b43/phy_n.h b/drivers/net/wireless/broadcom/b43/phy_n.h
+--- a/drivers/net/wireless/broadcom/b43/phy_n.h	2026-12-07 19:34:43.983540849 +0200
++++ b/drivers/net/wireless/broadcom/b43/phy_n.h	2026-12-07 19:34:42.373034341 +0200
+@@ -974,7 +974,7 @@
+ 	int tx_pwr_last_recalc_limit;
+ 
+ 	u8 txrx_chain;
+-	u16 tx_rx_cal_phy_saveregs[11];
++	u16 tx_rx_cal_phy_saveregs[14];
+ 	u16 tx_rx_cal_radio_saveregs[22];
+ 
+ 	u16 rfctrl_intc1_save;
+diff -urN a/drivers/net/wireless/broadcom/b43/pio.c b/drivers/net/wireless/broadcom/b43/pio.c
+--- a/drivers/net/wireless/broadcom/b43/pio.c	2026-12-07 19:34:43.975557031 +0200
++++ b/drivers/net/wireless/broadcom/b43/pio.c	2026-12-07 19:34:42.385278415 +0200
+@@ -471,7 +471,7 @@
+ 	BUILD_BUG_ON(sizeof(wl->pio_scratchspace) < sizeof(struct b43_txhdr));
+ 	B43_WARN_ON(sizeof(wl->pio_scratchspace) < hdrlen);
+ 	err = b43_generate_txhdr(dev, (u8 *)txhdr, skb,
+-				 info, cookie);
++				 info, cookie, NULL);
+ 	if (err)
+ 		return err;
+ 
+diff -urN a/drivers/net/wireless/broadcom/b43/radio_2057.c b/drivers/net/wireless/broadcom/b43/radio_2057.c
+--- a/drivers/net/wireless/broadcom/b43/radio_2057.c	2026-12-07 19:34:43.989753237 +0200
++++ b/drivers/net/wireless/broadcom/b43/radio_2057.c	2026-12-07 19:34:42.367832284 +0200
+@@ -118,6 +118,13 @@
+ };
+ 
+ /* Extracted from MMIO dump of 6.30.223.248 */
++/* Radio 2057 rev 13: the values the wl 5.110.27 core writes at radio init (RT-N12 D1 capture) */
++static u16 r2057_rev13_init[][2] = {
++	{ 0x023, 0x03 }, { 0x051, 0x70 }, { 0x0a1, 0x20 }, { 0x0c4, 0x10 },
++	{ 0x0d6, 0x70 }, { 0x126, 0x20 }, { 0x149, 0x10 }, { 0x1b7, 0x0c },
++	{ 0x1c1, 0x01 }, { 0x1c2, 0x80 },
++};
++
+ static u16 r2057_rev14_init[][2] = {
+ 	{ 0x011, 0xfc }, { 0x030, 0x24 }, { 0x040, 0x1c }, { 0x082, 0x08 },
+ 	{ 0x0b4, 0x44 }, { 0x0c8, 0x01 }, { 0x0c9, 0x01 }, { 0x107, 0x08 },
+@@ -289,6 +296,102 @@
+ 	}
+ };
+ 
++/* Radio 2057 rev 13 (BCM5357/53572) on N-PHY rev 17: derived from the register writes of the
++ * wl 5.110.27 driver on an ASUS RT-N12 D1 (captured at the accessor level, 2.4 GHz, 20 MHz) */
++static const struct b43_nphy_chantabent_rev7_2g b43_nphy_chantab_phy_rev17_radio_rev13[] = {
++	{
++		.freq			= 2412,
++		RADIOREGS7_2G(0x48, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x6c,
++			      0x09, 0x0d, 0x08, 0x0e, 0x21, 0x03, 0xff, 0x21,
++			      0x03, 0xff),
++		PHYREGS(0x03c9, 0x03c5, 0x03c1, 0x043a, 0x043f, 0x0443),
++	},
++	{
++		.freq			= 2417,
++		RADIOREGS7_2G(0x4b, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x71,
++			      0x09, 0x0d, 0x08, 0x0e, 0x21, 0x03, 0xff, 0x21,
++			      0x03, 0xff),
++		PHYREGS(0x03cb, 0x03c7, 0x03c3, 0x0438, 0x043d, 0x0441),
++	},
++	{
++		.freq			= 2422,
++		RADIOREGS7_2G(0x4e, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x76,
++			      0x09, 0x0d, 0x08, 0x0e, 0x21, 0x03, 0xef, 0x21,
++			      0x03, 0xef),
++		PHYREGS(0x03cd, 0x03c9, 0x03c5, 0x0436, 0x043a, 0x043f),
++	},
++	{
++		.freq			= 2427,
++		RADIOREGS7_2G(0x52, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x7b,
++			      0x09, 0x0c, 0x08, 0x0e, 0x21, 0x03, 0xdf, 0x21,
++			      0x03, 0xdf),
++		PHYREGS(0x03cf, 0x03cb, 0x03c7, 0x0434, 0x0438, 0x043d),
++	},
++	{
++		.freq			= 2432,
++		RADIOREGS7_2G(0x55, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x80,
++			      0x09, 0x0c, 0x07, 0x0d, 0x21, 0x03, 0xcf, 0x21,
++			      0x03, 0xcf),
++		PHYREGS(0x03d1, 0x03cd, 0x03c9, 0x0431, 0x0436, 0x043a),
++	},
++	{
++		.freq			= 2437,
++		RADIOREGS7_2G(0x58, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x85,
++			      0x09, 0x0c, 0x07, 0x0d, 0x21, 0x03, 0xbf, 0x21,
++			      0x03, 0xbf),
++		PHYREGS(0x03d3, 0x03cf, 0x03cb, 0x042f, 0x0434, 0x0438),
++	},
++	{
++		.freq			= 2442,
++		RADIOREGS7_2G(0x5c, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x8a,
++			      0x09, 0x0b, 0x07, 0x0d, 0x21, 0x03, 0xaf, 0x21,
++			      0x03, 0xaf),
++		PHYREGS(0x03d5, 0x03d1, 0x03cd, 0x042d, 0x0431, 0x0436),
++	},
++	{
++		.freq			= 2447,
++		RADIOREGS7_2G(0x5f, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x8f,
++			      0x09, 0x0b, 0x07, 0x0d, 0x21, 0x03, 0x9f, 0x21,
++			      0x03, 0x9f),
++		PHYREGS(0x03d7, 0x03d3, 0x03cf, 0x042b, 0x042f, 0x0434),
++	},
++	{
++		.freq			= 2452,
++		RADIOREGS7_2G(0x62, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x94,
++			      0x09, 0x0b, 0x07, 0x0d, 0x21, 0x03, 0x8f, 0x21,
++			      0x03, 0x8f),
++		PHYREGS(0x03d9, 0x03d5, 0x03d1, 0x0429, 0x042d, 0x0431),
++	},
++	{
++		.freq			= 2457,
++		RADIOREGS7_2G(0x66, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x99,
++			      0x09, 0x0b, 0x07, 0x0c, 0x21, 0x03, 0x7f, 0x21,
++			      0x03, 0x7f),
++		PHYREGS(0x03db, 0x03d7, 0x03d3, 0x0427, 0x042b, 0x042f),
++	},
++	{
++		.freq			= 2462,
++		RADIOREGS7_2G(0x69, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0x9e,
++			      0x09, 0x0b, 0x07, 0x0c, 0x21, 0x03, 0x6f, 0x21,
++			      0x03, 0x6f),
++		PHYREGS(0x03dd, 0x03d9, 0x03d5, 0x0424, 0x0429, 0x042d),
++	},
++	{
++		.freq			= 2467,
++		RADIOREGS7_2G(0x6c, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0xa3,
++			      0x09, 0x0b, 0x06, 0x0c, 0x21, 0x03, 0x5f, 0x21,
++			      0x03, 0x5f),
++		PHYREGS(0x03df, 0x03db, 0x03d7, 0x0422, 0x0427, 0x042b),
++	},
++	{
++		.freq			= 2472,
++		RADIOREGS7_2G(0x70, 0x16, 0x30, 0x2b, 0x1f, 0x1f, 0x30, 0xa8,
++			      0x09, 0x0a, 0x06, 0x0b, 0x21, 0x03, 0x4f, 0x21,
++			      0x03, 0x4f),
++		PHYREGS(0x03e1, 0x03dd, 0x03d9, 0x0420, 0x0424, 0x0429),
++	},
++};
++
+ /* Extracted from MMIO dump of 6.30.223.248 */
+ static const struct b43_nphy_chantabent_rev7_2g b43_nphy_chantab_phy_rev17_radio_rev14[] = {
+ 	{
+@@ -567,7 +670,10 @@
+ 		}
+ 		break;
+ 	case 17:
+-		if (phy->radio_rev == 14) {
++		if (phy->radio_rev == 13) {
++			table = r2057_rev13_init[0];
++			size = ARRAY_SIZE(r2057_rev13_init);
++		} else if (phy->radio_rev == 14) {
+ 			table = r2057_rev14_init[0];
+ 			size = ARRAY_SIZE(r2057_rev14_init);
+ 		}
+@@ -608,7 +714,10 @@
+ 		}
+ 		break;
+ 	case 17:
+-		if (phy->radio_rev == 14) {
++		if (phy->radio_rev == 13) {
++			e_r7_2g = b43_nphy_chantab_phy_rev17_radio_rev13;
++			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev17_radio_rev13);
++		} else if (phy->radio_rev == 14) {
+ 			e_r7_2g = b43_nphy_chantab_phy_rev17_radio_rev14;
+ 			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev17_radio_rev14);
+ 		}
+diff -urN a/drivers/net/wireless/broadcom/b43/rfkill.c b/drivers/net/wireless/broadcom/b43/rfkill.c
+--- a/drivers/net/wireless/broadcom/b43/rfkill.c	2026-12-07 19:34:43.941269542 +0200
++++ b/drivers/net/wireless/broadcom/b43/rfkill.c	2026-12-07 19:34:42.426504320 +0200
+@@ -40,10 +40,10 @@
+ 	bool enabled;
+ 	bool brought_up = false;
+ 
+-	mutex_lock(&wl->mutex);
++	b43_lock(wl);
+ 	if (unlikely(b43_status(dev) < B43_STAT_INITIALIZED)) {
+ 		if (b43_bus_powerup(dev, 0)) {
+-			mutex_unlock(&wl->mutex);
++			b43_unlock(wl);
+ 			return;
+ 		}
+ 		b43_device_enable(dev, 0);
+@@ -66,5 +66,5 @@
+ 		b43_bus_may_powerdown(dev);
+ 	}
+ 
+-	mutex_unlock(&wl->mutex);
++	b43_unlock(wl);
+ }
+diff -urN a/drivers/net/wireless/broadcom/b43/tables_nphy.c b/drivers/net/wireless/broadcom/b43/tables_nphy.c
+--- a/drivers/net/wireless/broadcom/b43/tables_nphy.c	2026-12-07 19:34:43.990152551 +0200
++++ b/drivers/net/wireless/broadcom/b43/tables_nphy.c	2026-12-07 19:34:42.395157670 +0200
+@@ -2765,6 +2765,42 @@
+ };
+ 
+ /* Extracted from MMIO dump of 6.30.223.248 */
++/* TX gain table for radio 2057 rev 13 with the internal PA (iPA), 2.4 GHz: from the same capture */
++static const u32 b43_ntab_tx_gain_ipa_2057_rev13_2g[] = {
++	0x70df002e, 0x70d7002d, 0x70cf002d, 0x70c7002c,
++	0x70bf002c, 0x70b7002c, 0x70af002c, 0x70a7002b,
++	0x709f002b, 0x7097002c, 0x708f002c, 0x7087002c,
++	0x707f002c, 0x7077002c, 0x706f002d, 0x7067002e,
++	0x705f0030, 0x705f002e, 0x70570030, 0x7057002d,
++	0x704f0030, 0x704f002d, 0x704f002a, 0x7047002e,
++	0x7047002b, 0x70470029, 0x703f002c, 0x703f0029,
++	0x703f0027, 0x7037002c, 0x70370029, 0x70370027,
++	0x702f002c, 0x702f0029, 0x702f0027, 0x702f0025,
++	0x7027002c, 0x7027002a, 0x70270027, 0x70270025,
++	0x70270023, 0x701f002c, 0x701f002a, 0x701f0028,
++	0x701f0026, 0x701f0024, 0x701f0022, 0x701f001f,
++	0x701f001e, 0x7017002b, 0x70170029, 0x70170027,
++	0x70170024, 0x70170022, 0x70170020, 0x7017001f,
++	0x7017001d, 0x7017001b, 0x7017001a, 0x70170018,
++	0x70170017, 0x70170015, 0x700f002c, 0x700f0029,
++	0x700f0027, 0x700f0024, 0x700f0022, 0x700f0021,
++	0x700f001f, 0x700f001d, 0x700f001b, 0x700f001a,
++	0x700f0018, 0x700f0017, 0x700f0015, 0x700f0015,
++	0x700f0115, 0x700f0215, 0x700f0315, 0x700f0415,
++	0x700f0515, 0x700f0615, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++	0x700f0715, 0x700f0715, 0x700f0715, 0x700f0715,
++};
++
+ static const u32 b43_ntab_tx_gain_ipa_2057_rev14_2g[] = {
+ 	0x50df002e, 0x50cf002d, 0x50bf002c, 0x50b7002b,
+ 	0x50af002a, 0x50a70029, 0x509f0029, 0x50970028,
+@@ -2899,6 +2935,20 @@
+ 	0,
+ };
+ 
++/* Radio 2057 rev 13, 2.4 GHz: the PAD gain deltas of wl 5.110.27, indexed by
++ * the PAD gain of a TX gain entry (matches its table 26/27 offset 576 on the
++ * RT-N12 D1)
++ */
++static const s16 b43_ntab_rf_pwr_offset_2057_rev13_2g[] = {
++	-128, -128, -128, -102, -87,
++	-77, -69, -62, -56, -52,
++	-47, -43, -40, -37, -34,
++	-31, -28, -27, -25, -22,
++	-20, -18, -16, -14, -12,
++	-11, -9, -8, -6, -5,
++	-3, -2,
++};
++
+ /* Extracted from MMIO dump of 6.30.223.248
+  * Entries: 0, 26, 28, 29, 30, 31 were guessed
+  */
+@@ -3501,6 +3551,13 @@
+ 		{ 0x2, 0x12, 0x8 }, /* Core 0 */
+ 		{ 0x2, 0x18, 0x2 }, /* Core 1 */
+ 	};
++	/* { offset, value }: core 0 at 0x00, core 1 at 0x20 */
++	static const u8 antswlut1_values[][2] = {
++		{ 0x00, 0x01 }, { 0x04, 0x11 }, { 0x08, 0x01 },
++		{ 0x20, 0x04 }, { 0x21, 0x04 }, { 0x22, 0x08 }, { 0x24, 0x04 },
++		{ 0x25, 0x04 }, { 0x26, 0x08 }, { 0x28, 0x11 }, { 0x29, 0x11 },
++		{ 0x2a, 0x12 },
++	};
+ 
+ 	if (b43_current_band(dev->wl) == NL80211_BAND_5GHZ)
+ 		antswlut = sprom->fem.ghz5.antswlut;
+@@ -3518,6 +3575,12 @@
+ 			}
+ 		}
+ 		break;
++	case 1:
++		/* Seen on the ASUS RT-N12 D1 (BCM5357/53572): what wl 5.110.27 writes */
++		for (i = 0; i < ARRAY_SIZE(antswlut1_values); i++)
++			b43_ntab_write(dev, B43_NTAB8(9, antswlut1_values[i][0]),
++				       antswlut1_values[i][1]);
++		break;
+ 	default:
+ 		b43err(dev->wl, "Unsupported antswlut: %d\n", antswlut);
+ 		break;
+@@ -3654,6 +3717,8 @@
+ 	if (b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
+ 		switch (phy->rev) {
+ 		case 17:
++			if (phy->radio_rev == 13)
++				return b43_ntab_tx_gain_ipa_2057_rev13_2g;
+ 			if (phy->radio_rev == 14)
+ 				return b43_ntab_tx_gain_ipa_2057_rev14_2g;
+ 			break;
+@@ -3751,6 +3816,8 @@
+ 		case 17:
+ 			if (phy->radio_rev == 14)
+ 				return b43_ntab_rf_pwr_offset_2057_rev14_2g;
++			if (phy->radio_rev == 13)
++				return b43_ntab_rf_pwr_offset_2057_rev13_2g;
+ 			break;
+ 		case 16:
+ 			if (phy->radio_rev == 9)
+diff -urN a/drivers/net/wireless/broadcom/b43/xmit.c b/drivers/net/wireless/broadcom/b43/xmit.c
+--- a/drivers/net/wireless/broadcom/b43/xmit.c	2026-12-07 19:34:43.975821154 +0200
++++ b/drivers/net/wireless/broadcom/b43/xmit.c	2026-12-07 19:34:42.442986456 +0200
+@@ -31,6 +31,7 @@
+ #include "phy_common.h"
+ #include "dma.h"
+ #include "pio.h"
++#include "ampdu.h"
+ 
+ static const struct b43_tx_legacy_rate_phy_ctl_entry b43_tx_legacy_rate_phy_ctl[] = {
+ 	{ B43_CCK_RATE_1MB,	0x0,			0x0 },
+@@ -63,6 +64,155 @@
+ 	return NULL;
+ }
+ 
++/*
++ * 802.11n, HT20 (b43_setup_bands()): an MCS as the header carries it. The
++ * legacy rate with the same modulation and coding (MCS 7, 5/6, has none),
++ * and the data bits per OFDM symbol of one stream on 52 data subcarriers.
++ */
++static const u8 b43_mcs_legacy_rate[8] = {
++	B43_OFDM_RATE_6MB, B43_OFDM_RATE_12MB, B43_OFDM_RATE_18MB,
++	B43_OFDM_RATE_24MB, B43_OFDM_RATE_36MB, B43_OFDM_RATE_48MB,
++	B43_OFDM_RATE_54MB, B43_OFDM_RATE_54MB,
++};
++static const u16 b43_mcs_ndbps[8] = { 26, 52, 78, 104, 156, 208, 234, 260 };
++/* the same on the 108 data subcarriers of a 40 MHz channel */
++static const u16 b43_mcs_ndbps40[8] = { 54, 108, 162, 216, 324, 432, 486, 540 };
++
++static unsigned int b43_ht_ndbps(u8 mcs, bool bw40)
++{
++	return (bw40 ? b43_mcs_ndbps40 : b43_mcs_ndbps)[mcs % 8] * (mcs / 8 + 1);
++}
++
++/* An MCS sent 40 MHz wide: asked by rate control, on a 40 MHz channel */
++static bool b43_tx_rate_is_40mhz(struct b43_wldev *dev,
++				 const struct ieee80211_tx_rate *t)
++{
++	return (t->flags & IEEE80211_TX_RC_40_MHZ_WIDTH) && b43_is_40mhz(dev);
++}
++
++static int modparam_ampdu_rts = 2;
++module_param_named(ampdu_rts, modparam_ampdu_rts, int, 0644);
++MODULE_PARM_DESC(ampdu_rts, "RTS/CTS before each TX A-MPDU: 2 on every channel (default), 1 only on a 40 MHz channel, 0 never");
++
++static bool b43_tx_rate_is_ht(struct b43_wldev *dev,
++			      const struct ieee80211_tx_rate *t)
++{
++	return dev->phy.nphy_ht && t->idx >= 0 && t->idx < 16 &&
++	       (t->flags & IEEE80211_TX_RC_MCS);
++}
++
++/* OFDM symbols of @octets of data (service and tail bits included) */
++static unsigned int b43_ht_symbols(u8 mcs, unsigned int octets, bool bw40)
++{
++	unsigned int ndbps = b43_ht_ndbps(mcs, bw40);
++
++	return DIV_ROUND_UP(16 + 8 * octets + 6, ndbps);
++}
++
++/* Mixed-mode L-SIG length: 3 octets per 4 us after the L-SIG (HT-SIG,
++ * HT-STF, an HT-LTF per stream, the data), less 3. With the short guard
++ * interval the data symbols take 3.6 us, rounded up to 4 us in all. */
++static u16 b43_ht_lsig_len(u8 mcs, unsigned int octets, bool sgi, bool bw40)
++{
++	unsigned int nsym = b43_ht_symbols(mcs, octets, bw40);
++
++	if (sgi)
++		nsym = DIV_ROUND_UP(9 * nsym, 10);
++	return 3 * (nsym + (mcs / 8 + 1) + 3) - 3;
++}
++
++/* Airtime of an HT20 mixed-mode PPDU at 2.4 GHz, signal extension included */
++static unsigned int b43_ht_airtime(u8 mcs, unsigned int octets, bool bw40)
++{
++	return 36 + 4 * (mcs / 8) + 4 * b43_ht_symbols(mcs, octets, bw40) + 6;
++}
++
++/*
++ * The NAV of an acknowledged HT frame: SIFS and the response, a 14-byte ACK
++ * or a 32-byte compressed block ack, at the mandatory OFDM rate (24, 12 or
++ * 6 Mbit/s) at or below the MCS's legacy rate. mac80211 leaves it to the
++ * driver for MCS rates.
++ */
++static u16 b43_ht_nav(u8 mcs, bool block_ack)
++{
++	u8 rate = b43_mcs_legacy_rate[mcs % 8];
++	unsigned int ndbps = rate >= B43_OFDM_RATE_24MB ? 96 :
++			     rate >= B43_OFDM_RATE_12MB ? 48 : 24;
++
++	return 10 + 20 +
++	       4 * DIV_ROUND_UP(16 + 8 * (block_ack ? 32 : 14) + 6, ndbps) + 6;
++}
++
++/* The HT-SIG: MCS, bandwidth, length; smoothing, not sounding, reserved
++ * bit set; aggregation and short GI as asked; no STBC or LDPC. The PHY
++ * adds CRC and tail. */
++static void b43_generate_ht_sig(struct b43_plcp_hdr6 *plcp, u8 mcs,
++				unsigned int octets, bool aggregation,
++				bool sgi, bool bw40)
++{
++	memset(plcp, 0, sizeof(*plcp));
++	plcp->raw[0] = mcs | (bw40 ? 0x80 : 0);
++	plcp->raw[1] = octets & 0xff;
++	plcp->raw[2] = octets >> 8;
++	plcp->raw[3] = 0x07 | (aggregation ? 0x08 : 0) | (sgi ? 0x80 : 0);
++}
++
++/* On-air PSDU length of a TX frame: the hardware appends ICV and FCS. */
++unsigned int b43_tx_psdu_len(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	unsigned int len = skb->len + FCS_LEN;
++
++	if (info->control.hw_key)
++		len += info->control.hw_key->icv_len;
++	return len;
++}
++
++/* The mixed-mode L-SIG length field (12 bits) limits an HT PPDU. */
++bool b43_ampdu_tx_fits(u8 mcs, unsigned int ampdu_len, bool bw40)
++{
++	return b43_ht_lsig_len(mcs, ampdu_len, false, bw40) <= 4095;
++}
++
++/* Bytes from one MPDU start to the next for the peer's density code:
++ * 2^(density - 3) us at the MCS, none for code 0. */
++unsigned int b43_ampdu_tx_spacing(u8 mcs, u8 density, bool bw40)
++{
++	unsigned int ndbps = b43_ht_ndbps(mcs, bw40);
++
++	return density ? DIV_ROUND_UP((1 << density) * ndbps, 256) : 0;
++}
++
++/* The bandwidth bits of a 20 MHz frame: on a 40 MHz channel the control
++ * channel's half, the upper one for HT40- */
++static u16 b43_tx_bw20(struct b43_wldev *dev)
++{
++	if (b43_is_40mhz(dev) &&
++	    dev->phy.chandef->center_freq1 < dev->phy.chandef->chan->center_freq)
++		return B43_TXH_PHY1_BW_20U;
++	return B43_TXH_PHY1_BW_20;
++}
++
++static u16 b43_generate_tx_phy_ctl1_ht(struct b43_wldev *dev, u8 mcs,
++				       bool bw40)
++{
++	const struct b43_tx_legacy_rate_phy_ctl_entry *e;
++	u16 control = bw40 ? B43_TXH_PHY1_BW_40 : b43_tx_bw20(dev);
++
++	if (mcs % 8 == 7) {
++		control |= B43_TXH_PHY1_CRATE_5_6 | B43_TXH_PHY1_MODUL_QAM64;
++	} else {
++		e = b43_tx_legacy_rate_phy_ctl_ent(b43_mcs_legacy_rate[mcs % 8]);
++		if (e)
++			control |= e->coding_rate | e->modulation;
++	}
++	/* Two streams on the two cores, or one sent on both (CDD) */
++	if (mcs >= 8)
++		return control | B43_TXH_PHY1_MODE_SDM |
++		       (1 << B43_TXH_PHY1_NSS_SHIFT);
++	return control | B43_TXH_PHY1_MODE_CDD;
++}
++
+ /* Extract the bitrate index out of a CCK PLCP header. */
+ static int b43_plcp_get_bitrate_idx_cck(struct b43_plcp_hdr6 *plcp)
+ {
+@@ -186,8 +336,8 @@
+ 
+ 	if (phy->type == B43_PHYTYPE_LP)
+ 		bw = B43_TXH_PHY1_BW_20;
+-	else /* FIXME */
+-		bw = B43_TXH_PHY1_BW_20;
++	else
++		bw = b43_tx_bw20(dev);
+ 
+ 	if (0) { /* FIXME: MIMO */
+ 	} else if (b43_is_cck_rate(bitrate) && phy->type != B43_PHYTYPE_LP) {
+@@ -249,7 +399,8 @@
+ 		       u8 *_txhdr,
+ 		       struct sk_buff *skb_frag,
+ 		       struct ieee80211_tx_info *info,
+-		       u16 cookie)
++		       u16 cookie,
++		       const struct b43_txhdr_ampdu *ampdu)
+ {
+ 	const unsigned char *fragment_data = skb_frag->data;
+ 	unsigned int fragment_len = skb_frag->len;
+@@ -259,7 +410,7 @@
+ 	    (const struct ieee80211_hdr *)fragment_data;
+ 	int use_encryption = !!info->control.hw_key;
+ 	__le16 fctl = wlhdr->frame_control;
+-	struct ieee80211_rate *fbrate;
++	struct ieee80211_rate *fbrate = NULL;
+ 	u8 rate, rate_fb;
+ 	int rate_ofdm, rate_fb_ofdm;
+ 	unsigned int plcp_fragment_len;
+@@ -270,18 +421,62 @@
+ 			      phy->type == B43_PHYTYPE_HT);
+ 	u8 extra_ft = 0;
+ 	struct ieee80211_rate *txrate;
+-	struct ieee80211_tx_rate *rates;
++	struct ieee80211_tx_rate *rates = info->control.rates;
++	struct ieee80211_supported_band *sband =
++		dev->wl->hw->wiphy->bands[info->band];
++	bool ht, ht_fb = false, sgi = false, sgi_fb = false;
++	bool bw40 = false, bw40_fb = false;
++	u8 mcs = 0, mcs_fb = 0;
++	unsigned int ppdu_len;
+ 
+ 	memset(txhdr, 0, sizeof(*txhdr));
+ 
+-	txrate = ieee80211_get_tx_rate(dev->wl->hw, info);
+-	rate = txrate ? txrate->hw_value : B43_CCK_RATE_1MB;
++	/* 802.11n: an MCS, and an MCS or a legacy rate as the fallback */
++	ht = dev->fw.hdr_format == B43_FW_HDR_598 &&
++	     b43_tx_rate_is_ht(dev, &rates[0]);
++	if (ht) {
++		mcs = rates[0].idx;
++		sgi = rates[0].flags & IEEE80211_TX_RC_SHORT_GI;
++		bw40 = b43_tx_rate_is_40mhz(dev, &rates[0]);
++		txrate = NULL;
++		rate = b43_mcs_legacy_rate[mcs % 8];
++		if (b43_tx_rate_is_ht(dev, &rates[1])) {
++			ht_fb = true;
++			mcs_fb = rates[1].idx;
++			sgi_fb = rates[1].flags & IEEE80211_TX_RC_SHORT_GI;
++			bw40_fb = b43_tx_rate_is_40mhz(dev, &rates[1]);
++		} else if (!ampdu && rates[1].idx >= 0 && !(rates[1].flags & IEEE80211_TX_RC_MCS) &&
++			   rates[1].idx < sband->n_bitrates) {
++			fbrate = &sband->bitrates[rates[1].idx];
++		} else {
++			ht_fb = true;
++			mcs_fb = mcs;
++			bw40_fb = bw40;
++		}
++		/* No RTS/CTS for HT frames yet: mac80211 computes their
++		 * durations from legacy rates only. */
++		rates[0].flags &= ~(IEEE80211_TX_RC_USE_RTS_CTS |
++				    IEEE80211_TX_RC_USE_CTS_PROTECT);
++	} else {
++		/* A-MPDU members go at an MCS */
++		if (ampdu)
++			return -EINVAL;
++		txrate = ieee80211_get_tx_rate(dev->wl->hw, info);
++		rate = txrate ? txrate->hw_value : B43_CCK_RATE_1MB;
++		/* A legacy rate falls back to itself rather than to an MCS */
++		if (rates[1].idx >= 0 && (rates[1].flags & IEEE80211_TX_RC_MCS))
++			fbrate = txrate;
++		else
++			fbrate = ieee80211_get_alt_retry_rate(dev->wl->hw, info, 0) ? : txrate;
++	}
+ 	rate_ofdm = b43_is_ofdm_rate(rate);
+-	fbrate = ieee80211_get_alt_retry_rate(dev->wl->hw, info, 0) ? : txrate;
+-	rate_fb = fbrate->hw_value;
++	rate_fb = ht_fb ? b43_mcs_legacy_rate[mcs_fb % 8] :
++		  (fbrate ? fbrate->hw_value : rate);
+ 	rate_fb_ofdm = b43_is_ofdm_rate(rate_fb);
+ 
+-	if (rate_ofdm)
++	if (ht)
++		txhdr->phy_rate = mcs;
++	else if (rate_ofdm)
+ 		txhdr->phy_rate = b43_plcp_get_ratecode_ofdm(rate);
+ 	else
+ 		txhdr->phy_rate = b43_plcp_get_ratecode_cck(rate);
+@@ -289,7 +484,9 @@
+ 	memcpy(txhdr->tx_receiver, wlhdr->addr1, ETH_ALEN);
+ 
+ 	/* Calculate duration for fallback rate */
+-	if ((rate_fb == rate) ||
++	if (ht) {
++		/* set below, after the frame's length is known */
++	} else if ((rate_fb == rate) ||
+ 	    (wlhdr->duration_id & cpu_to_le16(0x8000)) ||
+ 	    (wlhdr->duration_id == cpu_to_le16(0))) {
+ 		/* If the fallback rate equals the normal rate or the
+@@ -350,7 +547,35 @@
+ 			memcpy(txhdr->iv, ((u8 *) wlhdr) + wlhdr_len, iv_len);
+ 		}
+ 	}
+-	switch (dev->fw.hdr_format) {
++	if (ht) {
++		/* mac80211 leaves the NAV of an MCS frame to the driver */
++		u16 nav = 0, nav_fb = 0;
++
++		if (!(info->flags & IEEE80211_TX_CTL_NO_ACK) &&
++		    !is_multicast_ether_addr(wlhdr->addr1)) {
++			nav = b43_ht_nav(mcs, ampdu);
++			nav_fb = ht_fb ? b43_ht_nav(mcs_fb, ampdu) : nav;
++			if (ieee80211_has_morefrags(fctl)) {
++				/* the next fragment, at most as long as this */
++				nav = 3 * nav - 20 +
++				      b43_ht_airtime(mcs, plcp_fragment_len, bw40);
++				nav_fb = 3 * nav_fb - 20 +
++					 b43_ht_airtime(ht_fb ? mcs_fb : mcs,
++							plcp_fragment_len,
++							ht_fb ? bw40_fb : bw40);
++			}
++		}
++		((struct ieee80211_hdr *)wlhdr)->duration_id = cpu_to_le16(nav);
++		txhdr->dur_fb = ht_fb || !fbrate ? cpu_to_le16(nav_fb) :
++			ieee80211_generic_frame_duration(dev->wl->hw,
++				info->control.vif, info->band, fragment_len, fbrate);
++		/* The first member's PLCP describes the whole A-MPDU */
++		ppdu_len = ampdu && ampdu->first ? ampdu->len : plcp_fragment_len;
++		b43_generate_ht_sig(&txhdr->format_598.plcp, mcs, ppdu_len,
++				    ampdu && ampdu->first, sgi, bw40);
++		txhdr->mimo_modelen = cpu_to_le16(b43_ht_lsig_len(mcs, ppdu_len,
++								  sgi, bw40));
++	} else switch (dev->fw.hdr_format) {
+ 	case B43_FW_HDR_598:
+ 		b43_generate_plcp_hdr((struct b43_plcp_hdr4 *)(&txhdr->format_598.plcp),
+ 				      plcp_fragment_len, rate);
+@@ -364,11 +589,22 @@
+ 				      plcp_fragment_len, rate);
+ 		break;
+ 	}
+-	b43_generate_plcp_hdr((struct b43_plcp_hdr4 *)(&txhdr->plcp_fb),
+-			      plcp_fragment_len, rate_fb);
++	if (ht_fb) {
++		ppdu_len = ampdu && ampdu->first ? ampdu->len : plcp_fragment_len;
++		b43_generate_ht_sig(&txhdr->plcp_fb, mcs_fb, plcp_fragment_len,
++				    false, sgi_fb, bw40_fb);
++		txhdr->mimo_ratelen_fb =
++			cpu_to_le16(b43_ht_lsig_len(mcs_fb, ppdu_len, sgi_fb,
++						    bw40_fb));
++	} else {
++		b43_generate_plcp_hdr((struct b43_plcp_hdr4 *)(&txhdr->plcp_fb),
++				      plcp_fragment_len, rate_fb);
++	}
+ 
+ 	/* Extra Frame Types */
+-	if (rate_fb_ofdm)
++	if (ht_fb)
++		extra_ft |= B43_TXH_EFT_FB_HT;
++	else if (rate_fb_ofdm)
+ 		extra_ft |= B43_TXH_EFT_FB_OFDM;
+ 	else
+ 		extra_ft |= B43_TXH_EFT_FB_CCK;
+@@ -380,7 +616,9 @@
+ 	txhdr->chan_radio_code = phy->channel;
+ 
+ 	/* PHY TX Control word */
+-	if (rate_ofdm)
++	if (ht)
++		phy_ctl |= B43_TXH_PHY_ENC_HT;
++	else if (rate_ofdm)
+ 		phy_ctl |= B43_TXH_PHY_ENC_OFDM;
+ 	else
+ 		phy_ctl |= B43_TXH_PHY_ENC_CCK;
+@@ -407,15 +645,21 @@
+ 		B43_WARN_ON(1);
+ 	}
+ 
+-	rates = info->control.rates;
+ 	/* MAC control */
+ 	if (!(info->flags & IEEE80211_TX_CTL_NO_ACK))
+ 		mac_ctl |= B43_TXH_MAC_ACK;
+ 	/* use hardware sequence counter as the non-TID counter */
+ 	if (info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ)
+ 		mac_ctl |= B43_TXH_MAC_HWSEQ;
+-	if (info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT)
++	if ((info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT) &&
++	    (!ampdu || ampdu->first))
+ 		mac_ctl |= B43_TXH_MAC_STMSDU;
++	if (ampdu && ampdu->last)
++		mac_ctl |= B43_TXH_MAC_AMPDU_LAST;
++	else if (ampdu && ampdu->first)
++		mac_ctl |= B43_TXH_MAC_AMPDU_FIRST;
++	else if (ampdu)
++		mac_ctl |= B43_TXH_MAC_AMPDU_INTER;
+ 	if (!phy->gmode)
+ 		mac_ctl |= B43_TXH_MAC_5GHZ;
+ 
+@@ -552,6 +796,52 @@
+ 		}
+ 	}
+ 
++	/*
++	 * RTS/CTS before an A-MPDU, as wl does (its microcode counters: one
++	 * RTS per A-MPDU): a collision then costs the RTS, not the A-MPDU.
++	 * Without it about 45% of 40 MHz A-MPDUs got no block ack here, with
++	 * it 25% (download 12 -> 17 Mbit/s); at 20 MHz download went from
++	 * 8-12 to ~16 Mbit/s on a busy channel 6.
++	 * mac80211 cannot compute the durations of MCS frames, so they are
++	 * computed here: SIFS, CTS (24 Mbit/s), SIFS, the PPDU, SIFS, BA.
++	 */
++	if (ht && ampdu && ampdu->first && modparam_ampdu_rts &&
++	    phy->chandef && (b43_is_40mhz(dev) || modparam_ampdu_rts == 2) &&
++	    dev->fw.hdr_format == B43_FW_HDR_598) {
++		struct ieee80211_rts *rts =
++			(struct ieee80211_rts *)txhdr->format_598.rts_frame;
++		const unsigned int cts = 20 + 4 * DIV_ROUND_UP(16 + 8 * 14 + 6, 96);
++		unsigned int len = sizeof(*rts) + FCS_LEN;
++		u16 dur, dur_fb;
++
++		dur = 10 + cts + 10 + b43_ht_airtime(mcs, ampdu->len, bw40) +
++		      b43_ht_nav(mcs, true);
++		dur_fb = 10 + cts + 10 +
++			 b43_ht_airtime(ht_fb ? mcs_fb : mcs, ampdu->len,
++					ht_fb ? bw40_fb : bw40) +
++			 b43_ht_nav(ht_fb ? mcs_fb : mcs, true);
++		memset(rts, 0, sizeof(*rts));
++		rts->frame_control = cpu_to_le16(IEEE80211_FTYPE_CTL |
++						 IEEE80211_STYPE_RTS);
++		rts->duration = cpu_to_le16(dur);
++		memcpy(rts->ra, wlhdr->addr1, ETH_ALEN);
++		memcpy(rts->ta, wlhdr->addr2, ETH_ALEN);
++		b43_generate_plcp_hdr((struct b43_plcp_hdr4 *)
++				      &txhdr->format_598.rts_plcp, len,
++				      B43_OFDM_RATE_24MB);
++		b43_generate_plcp_hdr((struct b43_plcp_hdr4 *)&txhdr->rts_plcp_fb,
++				      len, B43_OFDM_RATE_24MB);
++		txhdr->rts_dur_fb = cpu_to_le16(dur_fb);
++		txhdr->phy_rate_rts = b43_plcp_get_ratecode_ofdm(B43_OFDM_RATE_24MB);
++		extra_ft |= B43_TXH_EFT_RTS_OFDM | B43_TXH_EFT_RTSFB_OFDM;
++		mac_ctl |= B43_TXH_MAC_SENDRTS;
++		if (fill_phy_ctl1) {
++			txhdr->phy_ctl1_rts = cpu_to_le16(
++				b43_generate_tx_phy_ctl1(dev, B43_OFDM_RATE_24MB));
++			txhdr->phy_ctl1_rts_fb = txhdr->phy_ctl1_rts;
++		}
++	}
++
+ 	/* Magic cookie */
+ 	switch (dev->fw.hdr_format) {
+ 	case B43_FW_HDR_598:
+@@ -566,12 +856,19 @@
+ 	}
+ 
+ 	if (fill_phy_ctl1) {
+-		txhdr->phy_ctl1 =
+-			cpu_to_le16(b43_generate_tx_phy_ctl1(dev, rate));
+-		txhdr->phy_ctl1_fb =
+-			cpu_to_le16(b43_generate_tx_phy_ctl1(dev, rate_fb));
++		txhdr->phy_ctl1 = cpu_to_le16(ht ?
++			b43_generate_tx_phy_ctl1_ht(dev, mcs, bw40) :
++			b43_generate_tx_phy_ctl1(dev, rate));
++		txhdr->phy_ctl1_fb = cpu_to_le16(ht_fb ?
++			b43_generate_tx_phy_ctl1_ht(dev, mcs_fb, bw40_fb) :
++			b43_generate_tx_phy_ctl1(dev, rate_fb));
+ 	}
+ 
++	/* The null delimiters after an A-MPDU member, in byte 5 of the RTS
++	 * fallback PLCP (a legacy PLCP uses bytes 0-3), as b43-next has it */
++	if (ampdu)
++		txhdr->rts_plcp_fb.raw[5] = ampdu->ndelim;
++
+ 	/* Apply the bitfields */
+ 	txhdr->mac_ctl = cpu_to_le32(mac_ctl);
+ 	txhdr->phy_ctl = cpu_to_le16(phy_ctl);
+@@ -766,7 +1063,27 @@
+ 		break;
+ 	}
+ 
+-	if (phystat0 & B43_RX_PHYST0_OFDM)
++	if (dev->phy.nphy_ht &&
++	    (phystat0 & B43_RX_PHYST0_FTYPE) >= B43_RX_PHYST0_PRE_N) {
++		/* 802.11n: the PLCP is the HT-SIG. N-PHY rev 17 reports
++		 * standard HT frames as type 2 (PRE_N). The MPDUs after the
++		 * first of an A-MPDU come without one (all zero): they get
++		 * the last HT-SIG seen. */
++		if (plcp->data || plcp->raw[4] || plcp->raw[5])
++			memcpy(dev->rx_ht_sig, plcp->raw, sizeof(dev->rx_ht_sig));
++		else
++			memcpy(plcp->raw, dev->rx_ht_sig, sizeof(dev->rx_ht_sig));
++		rate_idx = plcp->raw[0] & 0x7f;
++		status.encoding = RX_ENC_HT;
++		if (plcp->raw[0] & 0x80)
++			status.bw = RATE_INFO_BW_40;
++		if (plcp->raw[3] & 0x80)
++			status.enc_flags |= RX_ENC_FLAG_SHORT_GI;
++		if (plcp->raw[3] & 0x40)
++			status.enc_flags |= RX_ENC_FLAG_LDPC;
++		if (rate_idx > 31)
++			rate_idx = -1;
++	} else if (phystat0 & B43_RX_PHYST0_OFDM)
+ 		rate_idx = b43_plcp_get_bitrate_idx_ofdm(plcp,
+ 					!!(chanstat & B43_RX_CHAN_5GHZ));
+ 	else
+@@ -823,6 +1140,11 @@
+ 			status.band = NL80211_BAND_2GHZ;
+ 		status.freq =
+ 			ieee80211_channel_to_frequency(chanid, status.band);
++		/* On a 40 MHz channel the cookie holds the centre channel:
++		 * report the control channel, mac80211 drops the rest */
++		if (dev->phy.chandef && b43_is_40mhz(dev) &&
++		    chanid == b43_center_channel(dev))
++			status.freq = dev->phy.chandef->chan->center_freq;
+ 		break;
+ 	default:
+ 		B43_WARN_ON(1);
+@@ -830,7 +1152,10 @@
+ 	}
+ 
+ 	memcpy(IEEE80211_SKB_RXCB(skb), &status, sizeof(status));
+-	ieee80211_rx_ni(dev->wl->hw, skb);
++	if (dev->wl->rx_napi)
++		__skb_queue_tail(&dev->wl->rx_batch, skb);	/* NAPI poll */
++	else
++		ieee80211_rx_ni(dev->wl->hw, skb);
+ 
+ #if B43_DEBUG
+ 	dev->rx_count++;
+@@ -844,10 +1169,15 @@
+ 			 const struct b43_txstatus *status)
+ {
+ 	b43_debugfs_log_txstat(dev, status);
++	dev->txstat_seen++;
+ 
+-	if (status->intermediate)
++	if (status->for_ampdu) {
++		/* One status for a whole A-MPDU, only DMA sends them */
++		if (!b43_using_pio_transfers(dev))
++			b43_ampdu_txstatus(dev, status);
+ 		return;
+-	if (status->for_ampdu)
++	}
++	if (status->intermediate)
+ 		return;
+ 	if (!status->acked)
+ 		dev->wl->ieee_stats.dot11ACKFailureCount++;
+@@ -863,7 +1193,13 @@
+ 	else
+ 		b43_dma_handle_txstatus(dev, status);
+ 
+-	b43_phy_txpower_check(dev, 0);
++	/* The check may sleep (MAC suspend): from NAPI or with BH off, leave it to a work. */
++	if (in_softirq() || in_irq()) {
++		if (time_after_eq(jiffies, dev->phy.next_txpwr_check_time))
++			ieee80211_queue_work(dev->wl->hw, &dev->wl->txpower_check_work);
++	} else {
++		b43_phy_txpower_check(dev, 0);
++	}
+ }
+ 
+ /* Fill out the mac80211 TXstatus report based on the b43-specific
+@@ -882,6 +1218,17 @@
+ 	retry_limit = report->status.rates[0].count;
+ 	ieee80211_tx_info_clear_status(report);
+ 
++	/* A frame of a block ack session sent alone: minstrel_ht takes the
++	 * status of a CTL_AMPDU frame only with STAT_AMPDU */
++	if (report->flags & IEEE80211_TX_CTL_AMPDU) {
++		report->flags |= IEEE80211_TX_STAT_AMPDU;
++		report->status.ampdu_len = 1;
++		report->status.ampdu_ack_len = status->acked ? 1 : 0;
++		/* Dropped: mac80211's BAR moves the peer's reorder window
++		 * past it, or the peer holds the frames after it */
++		if (!status->acked)
++			report->flags |= IEEE80211_TX_STAT_AMPDU_NO_BACK;
++	}
+ 	if (status->acked) {
+ 		/* The frame was ACKed. */
+ 		report->flags |= IEEE80211_TX_STAT_ACK;
+@@ -937,3 +1284,15 @@
+ 	else
+ 		b43_dma_tx_resume(dev);
+ }
++
++/* Whether an A-MPDU member was acknowledged: the block ack came and has its
++ * bit, counted from the first member's sequence number. */
++bool b43_txstatus_mpdu_acked(const struct b43_txstatus *status,
++			     const struct sk_buff *skb)
++{
++	const struct ieee80211_hdr *hdr = (const void *)skb->data;
++	u16 sn = IEEE80211_SEQ_TO_SN(le16_to_cpu(hdr->seq_ctrl));
++	unsigned int off = (sn - status->ba_ssn) & IEEE80211_MAX_SN;
++
++	return status->acked && off < 64 && (status->ba_bitmap & BIT_ULL(off));
++}
+diff -urN a/drivers/net/wireless/broadcom/b43/xmit.h b/drivers/net/wireless/broadcom/b43/xmit.h
+--- a/drivers/net/wireless/broadcom/b43/xmit.h	2026-12-07 19:34:43.976152544 +0200
++++ b/drivers/net/wireless/broadcom/b43/xmit.h	2026-12-07 19:34:42.386059492 +0200
+@@ -173,6 +173,7 @@
+ #define  B43_TXH_PHY1_MODE_CDD		0x0008 /* CDD */
+ #define  B43_TXH_PHY1_MODE_STBC		0x0010 /* STBC */
+ #define  B43_TXH_PHY1_MODE_SDM		0x0018 /* SDM */
++#define B43_TXH_PHY1_NSS_SHIFT		14 /* Spatial streams - 1 (SDM) */
+ #define B43_TXH_PHY1_CRATE		0x0700 /* Coding rate */
+ #define  B43_TXH_PHY1_CRATE_1_2		0x0000 /* 1/2 */
+ #define  B43_TXH_PHY1_CRATE_2_3		0x0100 /* 2/3 */
+@@ -203,10 +204,24 @@
+ }
+ 
+ 
++/* A-MPDU membership of one TX header */
++struct b43_txhdr_ampdu {
++	bool first;
++	bool last;
++	/* The whole A-MPDU's PSDU length, delimiters and padding included */
++	unsigned int len;
++	/* Null delimiters the microcode puts after this member */
++	u8 ndelim;
++};
++
+ int b43_generate_txhdr(struct b43_wldev *dev,
+-		       u8 * txhdr,
++		       u8 *txhdr,
+ 		       struct sk_buff *skb_frag,
+-		       struct ieee80211_tx_info *txctl, u16 cookie);
++		       struct ieee80211_tx_info *txctl, u16 cookie,
++		       const struct b43_txhdr_ampdu *ampdu);
++unsigned int b43_tx_psdu_len(struct sk_buff *skb);
++bool b43_ampdu_tx_fits(u8 mcs, unsigned int ampdu_len, bool bw40);
++unsigned int b43_ampdu_tx_spacing(u8 mcs, u8 density, bool bw40);
+ 
+ /* Transmit Status */
+ struct b43_txstatus {
+@@ -221,8 +236,13 @@
+ 	u8 intermediate;	/* Intermediate status notification (not final) */
+ 	u8 for_ampdu;		/* Status is for an AMPDU (afterburner) */
+ 	u8 acked;		/* Wireless ACK received */
++	u16 ba_ssn;		/* A-MPDU: sequence number of the first MPDU */
++	u64 ba_bitmap;		/* A-MPDU: block ack bitmap from ba_ssn */
+ };
+ 
++bool b43_txstatus_mpdu_acked(const struct b43_txstatus *status,
++			     const struct sk_buff *skb);
++
+ /* txstatus supp_reason values */
+ enum {
+ 	B43_TXST_SUPP_NONE,	/* Not suppressed */
+diff -urN a/net/mac80211/agg-tx.c b/net/mac80211/agg-tx.c
+--- a/net/mac80211/agg-tx.c	2026-12-07 19:34:43.948542033 +0200
++++ b/net/mac80211/agg-tx.c	2026-12-07 19:34:42.415471376 +0200
+@@ -493,6 +493,13 @@
+ 		       "BA request denied - HW unavailable for %pM tid %d\n",
+ 		       sta->sta.addr, tid);
+ 		spin_lock_bh(&sta->lock);
++		/* Back off as after failed requests: rate control asks again
++		 * on every frame, and each attempt costs this work, an RCU
++		 * grace period and the driver's lock. Retry in 2 s. */
++		if (sta->ampdu_mlme.addba_req_num[tid] <= HT_AGG_BURST_RETRIES)
++			sta->ampdu_mlme.addba_req_num[tid] = HT_AGG_BURST_RETRIES + 1;
++		sta->ampdu_mlme.last_addba_req_time[tid] =
++			jiffies - HT_AGG_RETRIES_PERIOD + 2 * HZ;
+ 		ieee80211_agg_splice_packets(sdata, tid_tx, tid);
+ 		ieee80211_assign_tid_tx(sta, tid, NULL);
+ 		ieee80211_agg_splice_finish(sdata, tid);
+diff -urN a/net/mac80211/rx.c b/net/mac80211/rx.c
+--- a/net/mac80211/rx.c	2026-12-07 19:34:43.944001372 +0200
++++ b/net/mac80211/rx.c	2026-12-07 19:34:42.421033334 +0200
+@@ -4031,10 +4031,12 @@
+ 
+ 	fastrx.uses_rss = ieee80211_hw_check(&local->hw, USES_RSS);
+ 
+-	/* fast-rx doesn't do reordering */
++	/* fast-rx doesn't do reordering: without the driver's reordering
++	 * buffer, only the frames that arrive in order with nothing
++	 * buffered take it (ieee80211_fast_rx_sw_checks()) */
+ 	if (ieee80211_hw_check(&local->hw, AMPDU_AGGREGATION) &&
+ 	    !ieee80211_hw_check(&local->hw, SUPPORTS_REORDERING_BUFFER))
+-		goto clear;
++		fastrx.sw_checks = true;
+ 
+ 	switch (sdata->vif.type) {
+ 	case NL80211_IFTYPE_STATION:
+@@ -4072,8 +4074,10 @@
+ 		/* parallel-rx requires this, at least with calls to
+ 		 * ieee80211_sta_ps_transition()
+ 		 */
++		/* without AP_LINK_PS, frames of a station in or entering
++		 * power save take the slow path (sw checks) */
+ 		if (!ieee80211_hw_check(&local->hw, AP_LINK_PS))
+-			goto clear;
++			fastrx.sw_checks = true;
+ 		fastrx.da_offs = offsetof(struct ieee80211_hdr, addr3);
+ 		fastrx.sa_offs = offsetof(struct ieee80211_hdr, addr2);
+ 		fastrx.expected_ds_bits = cpu_to_le16(IEEE80211_FCTL_TODS);
+@@ -4099,6 +4103,10 @@
+ 	if (!test_sta_flag(sta, WLAN_STA_AUTHORIZED))
+ 		goto clear;
+ 
++	/* the sw checks keep per-station state: one RX queue only */
++	if (fastrx.sw_checks && fastrx.uses_rss)
++		goto clear;
++
+ 	rcu_read_lock();
+ 	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
+ 	if (!key)
+@@ -4110,8 +4118,12 @@
+ 			goto clear_rcu;
+ 		case WLAN_CIPHER_SUITE_CCMP:
+ 		case WLAN_CIPHER_SUITE_CCMP_256:
++			break;
+ 		case WLAN_CIPHER_SUITE_GCMP:
+ 		case WLAN_CIPHER_SUITE_GCMP_256:
++			/* the sw checks know the CCMP PN only */
++			if (fastrx.sw_checks)
++				goto clear_rcu;
+ 			break;
+ 		default:
+ 			/* we also don't want to deal with WEP or cipher scheme
+@@ -4183,6 +4195,95 @@
+ 	mutex_unlock(&local->sta_mtx);
+ }
+ 
++/*
++ * Fast-rx without the driver's help (fast_rx->sw_checks): what the slow path
++ * would do to a frame here, for a QoS data frame that needs nothing else.
++ * Returns false (the slow path takes the frame, nothing changed) for a station
++ * in or entering power save, a duplicate, a replay, an unprotected frame with
++ * a key, or a frame of a block ack session that is not the next one in order
++ * with nothing buffered. Otherwise it advances the reordering window, the PN
++ * and the duplicate check as the slow path would and returns true.
++ */
++static bool ieee80211_fast_rx_sw_checks(struct ieee80211_rx_data *rx,
++					struct ieee80211_hdr *hdr, int hdrlen)
++{
++	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(rx->skb);
++	struct sta_info *sta = rx->sta;
++	struct tid_ampdu_rx *tid_agg_rx;
++	struct ieee80211_key *key;
++	u8 tid, ack_policy, pn[IEEE80211_CCMP_PN_LEN];
++	const u8 *ccmp;
++	u16 sn;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control) ||
++	    ieee80211_has_pm(hdr->frame_control) ||
++	    test_sta_flag(sta, WLAN_STA_PS_STA) ||
++	    test_sta_flag(sta, WLAN_STA_PS_DRIVER) ||
++	    (status->flag & (RX_FLAG_AMSDU_MORE | RX_FLAG_ALLOW_SAME_PN)))
++		return false;
++
++	/* ieee80211_rx_h_check_dup() */
++	if (ieee80211_has_retry(hdr->frame_control) &&
++	    sta->last_seq_ctrl[rx->seqno_idx] == hdr->seq_ctrl)
++		return false;
++
++	/* ieee80211_rx_h_decrypt() / ieee80211_crypto_ccmp_decrypt() */
++	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
++	if (!key)
++		key = rcu_dereference(rx->sdata->default_unicast_key);
++	if (key) {
++		if (!ieee80211_has_protected(hdr->frame_control) ||
++		    (key->conf.cipher != WLAN_CIPHER_SUITE_CCMP &&
++		     key->conf.cipher != WLAN_CIPHER_SUITE_CCMP_256) ||
++		    !(status->flag & RX_FLAG_DECRYPTED) ||
++		    !pskb_may_pull(rx->skb, hdrlen + IEEE80211_CCMP_HDR_LEN))
++			return false;
++		ccmp = rx->skb->data + hdrlen;
++		pn[0] = ccmp[7];
++		pn[1] = ccmp[6];
++		pn[2] = ccmp[5];
++		pn[3] = ccmp[4];
++		pn[4] = ccmp[1];
++		pn[5] = ccmp[0];
++		if (memcmp(pn, key->u.ccmp.rx_pn[rx->security_idx],
++			   IEEE80211_CCMP_PN_LEN) <= 0)
++			return false;
++	}
++
++	/* ieee80211_rx_reorder_ampdu() */
++	tid = ieee80211_get_tid(hdr);
++	ack_policy = *ieee80211_get_qos_ctl(hdr) &
++		     IEEE80211_QOS_CTL_ACK_POLICY_MASK;
++	sn = IEEE80211_SEQ_TO_SN(le16_to_cpu(hdr->seq_ctrl));
++	tid_agg_rx = rcu_dereference(sta->ampdu_mlme.tid_rx[tid]);
++	if (!tid_agg_rx) {
++		/* the slow path may answer with a DELBA */
++		if (ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_BLOCKACK)
++			return false;
++	} else if (ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_BLOCKACK ||
++		   ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_NORMAL) {
++		spin_lock(&tid_agg_rx->reorder_lock);
++		if (tid_agg_rx->auto_seq || !tid_agg_rx->started ||
++		    tid_agg_rx->stored_mpdu_num ||
++		    sn != tid_agg_rx->head_seq_num) {
++			spin_unlock(&tid_agg_rx->reorder_lock);
++			return false;
++		}
++		tid_agg_rx->head_seq_num = ieee80211_sn_inc(sn);
++		if (tid_agg_rx->timeout)
++			tid_agg_rx->last_rx = jiffies;
++		spin_unlock(&tid_agg_rx->reorder_lock);
++	}
++
++	/* committed: the state the slow path would leave */
++	if (key)
++		memcpy(key->u.ccmp.rx_pn[rx->security_idx], pn,
++		       IEEE80211_CCMP_PN_LEN);
++	rx->key = key;
++	sta->last_seq_ctrl[rx->seqno_idx] = hdr->seq_ctrl;
++	return true;
++}
++
+ static bool ieee80211_invoke_fast_rx(struct ieee80211_rx_data *rx,
+ 				     struct ieee80211_fast_rx *fast_rx)
+ {
+@@ -4210,7 +4311,7 @@
+ 	 * to a common data structure; drivers can implement that per queue
+ 	 * but we don't have that information in mac80211
+ 	 */
+-	if (!(status->flag & RX_FLAG_DUP_VALIDATED))
++	if (!(status->flag & RX_FLAG_DUP_VALIDATED) && !fast_rx->sw_checks)
+ 		return false;
+ 
+ #define FAST_RX_CRYPT_FLAGS	(RX_FLAG_PN_VALIDATED | RX_FLAG_DECRYPTED)
+@@ -4220,7 +4321,8 @@
+ 	 *  - DECRYPTED: necessary for PN_VALIDATED
+ 	 */
+ 	if (fast_rx->key &&
+-	    (status->flag & FAST_RX_CRYPT_FLAGS) != FAST_RX_CRYPT_FLAGS)
++	    (status->flag & FAST_RX_CRYPT_FLAGS) != FAST_RX_CRYPT_FLAGS &&
++	    !(fast_rx->sw_checks && (status->flag & RX_FLAG_DECRYPTED)))
+ 		return false;
+ 
+ 	if (unlikely(!ieee80211_is_data_present(hdr->frame_control)))
+@@ -4273,6 +4375,9 @@
+ 			return false;
+ 	}
+ 
++	if (fast_rx->sw_checks && !ieee80211_fast_rx_sw_checks(rx, hdr, hdrlen))
++		return false;
++
+ 	/* after this point, don't punt to the slowpath! */
+ 
+ 	if (rx->key && !(status->flag & RX_FLAG_MIC_STRIPPED) &&
+diff -urN a/net/mac80211/sta_info.h b/net/mac80211/sta_info.h
+--- a/net/mac80211/sta_info.h	2026-12-07 19:34:43.943395300 +0200
++++ b/net/mac80211/sta_info.h	2026-12-07 19:34:42.420033355 +0200
+@@ -347,7 +347,8 @@
+ 	u8 key:1,
+ 	   sta_notify:1,
+ 	   internal_forward:1,
+-	   uses_rss:1;
++	   uses_rss:1,
++	   sw_checks:1;
+ 	u8 da_offs, sa_offs;
+ 
+ 	struct rcu_head rcu_head;
