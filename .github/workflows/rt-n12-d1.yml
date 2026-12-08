@@ -1,10 +1,8 @@
 # Full source build of the ASUS RT-N12 D1 image (brcm47xx/mips74k, b43 with firmware 675.2101).
 #
-# The b43 firmware is cut from the ASUS RT-N12 D1 firmware download, so the firmware package and
-# the image contain Broadcom code: this workflow must never upload them, as artifacts, caches of
-# bin/ or build_dir/, or release assets. The only thing it publishes is kmod-b43 (b43.ko with our
-# patches and /etc/modules.d/b43: GPL code, no firmware), as one pre-release,
-# kmod-b43-latest, replaced on every push.
+# Publishes the sysupgrade/factory image (.trx) as one pre-release, rt-n12-d1-latest, replaced on
+# every push. Note: the image includes b43-firmware-wl5110, Broadcom's b43 firmware 675.2101 cut
+# from the ASUS RT-N12 D1 firmware download.
 name: rt-n12-d1
 
 on:
@@ -32,7 +30,7 @@ permissions:
   contents: read
 
 # one build per branch at a time: a newer push cancels the older run, which would otherwise race
-# it on replacing kmod-b43-latest
+# it on replacing rt-n12-d1-latest
 concurrency:
   group: rt-n12-d1-${{ github.ref }}
   cancel-in-progress: true
@@ -52,7 +50,7 @@ jobs:
         -v /opt/hostedtoolcache:/runner-free/toolcache
     timeout-minutes: 300
     permissions:
-      # create the kmod-b43 release
+      # create the image release
       contents: write
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -80,21 +78,20 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           OUT="$GITHUB_WORKSPACE/out" .github/ci/build-rt-n12-d1.sh
 
-      - name: Check kmod-b43 holds no firmware
+      - name: Check the image
         run: |
-          for p in out/*.ipk; do
-            list=$(tar -xzOf "$p" ./data.tar.gz | tar -tz)
-            echo "$p:"; echo "$list"
-            case "$list" in *lib/firmware*) echo "$p contains firmware: not publishing it"; exit 1;; esac
-          done
+          ls -l out/
+          [ -f out/openwrt-brcm47xx-mips74k-asus-rt-n12-d1-squashfs.trx ] || { echo "no RT-N12 D1 image"; exit 1; }
+          (cd out && sha256sum *.trx > sha256sums)
+          cat out/sha256sums
           echo "short_sha=$(echo "$GITHUB_SHA" | cut -c1-10)" >> "$GITHUB_ENV"
 
-      - name: Remove the previous kmod-b43 release
+      - name: Remove the previous image release
         if: github.event_name != 'pull_request'
         uses: actions/github-script@v7
         with:
           script: |
-            const tag = 'kmod-b43-latest';
+            const tag = 'rt-n12-d1-latest';
             try {
               const { data: rel } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag });
               await github.rest.repos.deleteRelease({ ...context.repo, release_id: rel.id });
@@ -103,20 +100,22 @@ jobs:
               await github.rest.git.deleteRef({ ...context.repo, ref: `tags/${tag}` });
             } catch (e) { if (e.status !== 422 && e.status !== 404) throw e; }
 
-      - name: Publish kmod-b43
+      - name: Publish the image
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: kmod-b43-latest
+          tag_name: rt-n12-d1-latest
           target_commitish: ${{ github.sha }}
-          name: kmod-b43 for ASUS RT-N12 D1 (${{ env.short_sha }})
+          name: OpenWrt 19.07.10 for ASUS RT-N12 D1 (${{ env.short_sha }})
           prerelease: true
-          files: out/*.ipk
+          files: |
+            out/*.trx
+            out/sha256sums
           body: |
-            b43 for the ASUS RT-N12 D1 (BCM5357/53572), OpenWrt 19.07.10 brcm47xx/mips74k, kernel 4.14,
-            built from ${{ github.sha }} on ${{ github.ref_name }}.
+            OpenWrt 19.07.10 for the ASUS RT-N12 D1 (BCM5357/53572, brcm47xx/mips74k), built from
+            ${{ github.sha }} on ${{ github.ref_name }}: b43 with 802.11n (ht=1 ht40=1), b43
+            firmware 675.2101, wpad-basic-wolfssl (WPA3/802.11w), LuCI.
 
-            Contains b43.ko and /etc/modules.d/b43 (`b43 ht=1 ht40=1`) only. It needs the b43
-            firmware 675.2101 in /lib/firmware/b43, which is Broadcom's and not included: cut it
-            from the ASUS RT-N12 D1 firmware's wl.ko with b43-fwcutter, as package
-            b43-firmware-wl5110 does. The module must match the image's kernel build.
+            The .trx is both the sysupgrade and the factory image: flash it with
+            `sysupgrade -n` from OpenWrt, or through the ASUS web UI / ASUS Firmware Restoration.
+            Experimental: tested on one RT-N12 D1 only.

@@ -9,15 +9,8 @@
 # Run from the top of the tree. A local build leaves the image, ready for sysupgrade or the
 # router's web UI, at
 #   bin/targets/brcm47xx/mips74k/openwrt-brcm47xx-mips74k-asus-rt-n12-d1-squashfs.trx
-# and kmod-b43 at bin/targets/brcm47xx/mips74k/packages/kmod-b43_*.ipk, but this script deletes
-# bin/ at the end (see below): for a local image, run the same steps by hand, or copy the .trx
-# out before the script ends.
+# and kmod-b43 at bin/targets/brcm47xx/mips74k/packages/kmod-b43_*.ipk
 #
-# Needs an OpenWrt 19.07 build host (python2, e.g. Ubuntu 20.04). It only checks that kmod-b43,
-# b43-firmware-wl5110 and the .trx image are produced and then deletes bin/: the firmware package
-# and the image contain Broadcom code cut from the ASUS firmware and must never be published (no
-# CI artifacts). Only kmod-b43 (b43.ko and /etc/modules.d/b43, GPL code, no firmware) is kept:
-# with OUT set it is copied there first, for the workflow to publish.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -70,10 +63,9 @@ grep -q 'b43-firmware-wl5110' $T/*rt-n12-d1*.manifest ||
 
 if [ -n "${OUT:-}" ] && [ $rc -eq 0 ]; then
 	mkdir -p "$OUT"
-	cp $T/packages/kmod-b43_*.ipk "$OUT"/
+	# cp $T/packages/kmod-b43_*.ipk "$OUT"/
+	cp $T/*.trx "$OUT"/
 	ls -l "$OUT"
 fi
 
-# never leave the firmware or the image (Broadcom code) behind
-rm -rf bin build_dir/target-*/broadcom-wl5110-*
 exit $rc
